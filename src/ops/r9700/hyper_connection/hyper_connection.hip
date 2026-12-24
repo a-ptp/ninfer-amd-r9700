@@ -626,6 +626,89 @@ __global__ __launch_bounds__(128) void down_wmma(const Bf16* residual, const Bf1
                              write_partial, tokens, [] {});
 }
 
+// Prefill widths with the meta already measured. One block holds all rank rows of 64 tokens in
+// one stream, so each normalized activation is formed once instead of once per 64 rows, and
+// the next slice is read while this one multiplies. Products and their order are down_wmma's.
+__global__ __launch_bounds__(256) void down_panel(const Bf16* residual, const Bf16* norm, Fp8 down,
+                                                   float* partial, unsigned tokens) {
+    constexpr unsigned TileK = 64, Stride = TileK / 8, Tiles = 4, TileT = Tiles * 16, Threads = 256;
+    constexpr unsigned Splits = kLargeDownSplits, Items = R * Stride / Threads, Inputs = TileT * Stride / Threads;
+    __shared__ B16x8 weights[R][Stride + 1];
+    __shared__ B16x8 inputs[TileT][Stride + 1];
+    const unsigned tid = threadIdx.x;
+    const unsigned axis = tid % 16;
+    const unsigned half = tid % kWave / 16;
+    const unsigned row = tid / kWave * 32 + axis;
+    const unsigned split_id = blockIdx.x % Splits;
+    const unsigned first = blockIdx.x / Splits * TileT;
+    const unsigned start = split_id * (F / Splits);
+    U32x2 codes[Items];
+    U32x4 state[Inputs], gamma;
+    const auto fetch = [&](unsigned k0) {
+#pragma unroll
+        for (unsigned q = 0; q < Items; ++q) {
+            const unsigned i = tid + q * Threads;
+            codes[q] = load_codes(down.codes + std::size_t(i / Stride) * F + k0 + i % Stride * 8);
+        }
+        gamma = *reinterpret_cast<const U32x4*>(norm + k0 + tid % Stride * 8);
+#pragma unroll
+        for (unsigned q = 0; q < Inputs; ++q) {
+            const unsigned i = tid + q * Threads, t = min(first + i / Stride, tokens - 1);
+            state[q] = *reinterpret_cast<const U32x4*>(residual + std::size_t(t) * F + k0 + i % Stride * 8);
+        }
+    };
+    F32x8 acc[Tiles][2]{};
+    fetch(start);
+    for (unsigned k0 = start; k0 < start + F / Splits; k0 += TileK) {
+#pragma unroll
+        for (unsigned q = 0; q < Items; ++q) {
+            const unsigned i = tid + q * Threads;
+            weights[i / Stride][i % Stride] = widen_codes(codes[q]);
+        }
+#pragma unroll
+        for (unsigned q = 0; q < Inputs; ++q) {
+            const unsigned i = tid + q * Threads;
+            const auto r = __builtin_bit_cast(Bf16Word, state[q]);
+            const auto g = __builtin_bit_cast(Bf16Word, gamma);
+            B16x8 packed;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float v = float(r.elems[e]);
+                short hi, lo;
+                split(fmaf(v, float(g.elems[e]), v), hi, lo);
+                packed[e] = hi;
+            }
+            inputs[i / Stride][i % Stride] = packed;
+        }
+        __syncthreads();
+        fetch(k0 + TileK < start + F / Splits ? k0 + TileK : k0);
+#pragma unroll
+        for (unsigned step = 0; step < TileK / 16; ++step) {
+            const unsigned k = step * 2 + half;
+            const B16x8 w[2]{weights[row][k], weights[row + 16][k]};
+#pragma unroll
+            for (unsigned tile = 0; tile < Tiles; ++tile) {
+                const auto a = inputs[tile * 16 + axis][k];
+#pragma unroll
+                for (int n = 0; n < 2; ++n)
+                    acc[tile][n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, w[n], acc[tile][n]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned t = first + tile * 16 + half * 8 + j;
+            if (t >= tokens) continue;
+#pragma unroll
+            for (int n = 0; n < 2; ++n)
+                partial[(std::size_t(t) * Splits + split_id) * R + row + n * 16] = acc[tile][n][j];
+        }
+    }
+}
+
 struct FinishShared {
     alignas(16) short stage[2][R];
 };
@@ -792,6 +875,95 @@ __global__ __launch_bounds__(128) void up_wmma(const Bf16* residual, const Bf16*
                    latent_exponent, x, tokens, [] {});
 }
 
+// Prefill widths. A wave owns 16 features of all four streams and Tiles * 16 tokens, so the
+// stream mix stays in its registers. The block stages the latent fragments once for its eight
+// waves, a wave issues every read of a stream before that stream's products, and a lane holds
+// eight neighbouring features of one token: residual reads and x writes are whole words.
+// The products, their order and every rounding are those of up_wmma.
+template <int Tiles>
+__global__ __launch_bounds__(256) void up_panel(const Bf16* residual, const Bf16* norm, Fp8 up,
+                                                 const B16x8* latent, const float* inverse,
+                                                 const int* latent_exponent, Bf16* x, unsigned tokens) {
+#pragma clang fp contract(off)
+    constexpr unsigned TileT = Tiles * 16, Fragments = R / 8, Threads = 256, Steps = R / 16;
+    __shared__ B16x8 staged[TileT][Fragments + 1];
+    const unsigned tid = threadIdx.x;
+    const unsigned axis = tid % 16;
+    const unsigned half = tid % kWave / 16;
+    const unsigned first = blockIdx.y * TileT;
+    const unsigned group = (blockIdx.x * (Threads / kWave) + tid / kWave) * 16;
+    const unsigned d = group + half * 8;
+#pragma unroll
+    for (unsigned q = 0; q < TileT * Fragments / Threads; ++q) {
+        const unsigned i = tid + q * Threads, local = i / (Fragments * 16) * 16 + i % 16;
+        staged[local][i / 16 % Fragments] =
+            first + local < tokens ? latent[std::size_t(first / 16) * (Fragments * 16) + i] : B16x8{};
+    }
+    U32x2 codes[Steps];
+    const auto fetch = [&](unsigned s) {
+#pragma unroll
+        for (unsigned step = 0; step < Steps; ++step)
+            codes[step] = load_codes(up.codes + std::size_t(s * H + group + axis) * R + step * 16 + half * 8);
+    };
+    fetch(0);
+    int latent_shift[Tiles];
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+        const unsigned t = first + tile * 16 + axis;
+        latent_shift[tile] = t < tokens ? latent_exponent[t] : 0;
+    }
+    __syncthreads();
+    float mixed[Tiles][8];
+#pragma unroll
+    for (unsigned s = 0; s < unsigned(S); ++s) {
+        const unsigned row = s * H + d;
+        const auto gamma = __builtin_bit_cast(Bf16Word, *reinterpret_cast<const uint4*>(norm + row));
+        const auto scale = *reinterpret_cast<const F32x8*>(up.scales + row);
+        Bf16Word state[Tiles];
+        float inverse_rms[Tiles];
+#pragma unroll
+        for (int tile = 0; tile < Tiles; ++tile) {
+            const unsigned t = min(first + tile * 16 + axis, tokens - 1);
+            state[tile] = __builtin_bit_cast(Bf16Word, *reinterpret_cast<const uint4*>(residual + std::size_t(t) * F + row));
+            inverse_rms[tile] = inverse[t * S + s];
+        }
+        HalfAccumulator acc[Tiles]{};
+#pragma unroll
+        for (unsigned step = 0; step < Steps; ++step) {
+            const auto w = half_codes(codes[step]);
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile)
+                acc[tile].dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                    w, __builtin_bit_cast(F16x8, staged[tile * 16 + axis][step * 2 + half]), acc[tile].dot);
+        }
+        // The next stream's weights travel while this one is finished.
+        if (s + 1 < unsigned(S)) fetch(s + 1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float mantissa = __builtin_amdgcn_frexp_mantf(scale[j]);
+            const int exponent = __builtin_amdgcn_frexp_expf(scale[j]);
+            const float g = float(gamma.elems[j]);
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile) {
+                const float r = float(state[tile].elems[j]);
+                const float z = fmaf(r, g, r) * inverse_rms[tile];
+                const float pre = __builtin_amdgcn_ldexpf(acc[tile].dot[j] * mantissa, latent_shift[tile] + exponent);
+                const float term = sigmoid(pre) * z;
+                mixed[tile][j] = s == 0 ? term : mixed[tile][j] + term;
+            }
+        }
+    }
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+        const unsigned t = first + tile * 16 + axis;
+        if (t >= tokens) continue;
+        Bf16Word out;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) out.elems[j] = Bf16(mixed[tile][j] * 0.25F);
+        *reinterpret_cast<uint4*>(x + std::size_t(t) * H + d) = __builtin_bit_cast(uint4, out);
+    }
+}
+
 // ---- One-launch inject + read ----------------------------------------------------------------
 // inject -> down/RMS -> finish -> up as phases of one launch, without the three launch boundaries.
 // A block takes a ticket when it starts, and tickets map to phases in order: whatever order the
@@ -950,14 +1122,21 @@ void launch_wmma(const Bf16* residual, const Bf16* norm, Fp8 down, Fp8 up, const
                                                           norm, write, inverse, write_partial);
         HIP_CHECK(hipGetLastError());
     }
-    down_wmma<Tiles, Splits><<<R / 64 * tiles * Splits + (output == nullptr ? count * S : 0), 128, 0, stream>>>(
-        residual, norm, down, write, partial, inverse, write_partial, count);
+    if (Splits == kLargeDownSplits && output != nullptr)
+        down_panel<<<tiles * Splits, 256, 0, stream>>>(residual, norm, down, partial, count);
+    else
+        down_wmma<Tiles, Splits><<<R / 64 * tiles * Splits + (output == nullptr ? count * S : 0), 128, 0, stream>>>(
+            residual, norm, down, write, partial, inverse, write_partial, count);
     HIP_CHECK(hipGetLastError());
     finish_down<Splits><<<count, 32, 0, stream>>>(down, partial, inverse, write_partial, latent, latent_exponent, scale);
     HIP_CHECK(hipGetLastError());
-    constexpr int up_tiles = Splits == kLargeDownSplits ? 4 : Tiles;
-    up_wmma<up_tiles><<<dim3(H / 16, (count + up_tiles * 16 - 1) / (up_tiles * 16)), 128, 0, stream>>>(
-        residual, norm, up, latent, inverse, latent_exponent, x, count);
+    if constexpr (Splits == kLargeDownSplits) {
+        up_panel<2><<<dim3(H / 128, (count + 31) / 32), 256, 0, stream>>>(
+            residual, norm, up, latent, inverse, latent_exponent, x, count);
+    } else {
+        up_wmma<Tiles><<<dim3(H / 16, (count + Tiles * 16 - 1) / (Tiles * 16)), 128, 0, stream>>>(
+            residual, norm, up, latent, inverse, latent_exponent, x, count);
+    }
 }
 
 void launch_read(const Bf16* residual, const Bf16* norm, Fp8 down, Fp8 up, const Bf16* write,
