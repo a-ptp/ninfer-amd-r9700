@@ -788,7 +788,6 @@ __global__ void __launch_bounds__(kJoinThreads)
 attention_joined(Columns c, Planes p, const hip_bfloat16* query, const JoinedBlock* lists,
                  const int* sizes, hip_bfloat16* out, int begin) {
     constexpr float kFloor = -3.0e38F; // finite, so that an unseen tile leaves a row's state alone
-    constexpr float kGrow  = 8.0F;     // probabilities may exceed one by exp(kGrow) before a rescale
     const int group = static_cast<int>(blockIdx.x), kv = static_cast<int>(blockIdx.y);
     const int thread = static_cast<int>(threadIdx.x), lane = thread % kWave;
     const int wave = __builtin_amdgcn_readfirstlane(thread / kWave);
@@ -937,7 +936,8 @@ attention_joined(Columns c, Planes p, const hip_bfloat16* query, const JoinedBlo
                 score[e] = seen >> e & 1U ? score[e] * 0.0625F : -INFINITY;
                 largest  = fmaxf(largest, score[e]);
             }
-            if (__ballot(largest > reference + kGrow) != 0) {
+            // Follow the maximum exactly: the largest probability is then one, free of rounding.
+            if (__ballot(largest > reference) != 0) {
                 const float raised = fmaxf(reference, fmaxf(largest, __shfl_xor(largest, 16, kWave)));
                 const float alpha  = expf(reference - raised);
                 reference = raised;
@@ -948,10 +948,11 @@ attention_joined(Columns c, Planes p, const hip_bfloat16* query, const JoinedBlo
             U4 probability;
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const float a = expf(score[2 * e] - reference), b = expf(score[2 * e + 1] - reference);
-                mass += a + b;
-                probability[e] = static_cast<unsigned short>(bf16(a)) |
-                                 static_cast<unsigned>(static_cast<unsigned short>(bf16(b))) << 16U;
+                const hip_bfloat16 a(expf(score[2 * e] - reference)), b(expf(score[2 * e + 1] - reference));
+                // Normalize by the weights actually applied, so that part of their rounding cancels.
+                mass += static_cast<float>(a) + static_cast<float>(b);
+                probability[e] = static_cast<unsigned short>(a.data) |
+                                 static_cast<unsigned>(static_cast<unsigned short>(b.data)) << 16U;
             }
 #pragma unroll
             for (int g = 0; g < kGroups; ++g)
