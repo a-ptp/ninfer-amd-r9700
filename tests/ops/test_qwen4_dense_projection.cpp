@@ -442,7 +442,8 @@ void qwen4_dense_projection_cold(const DeviceContext& device) {
         const auto stride     = (bytes + 255U) / 256U * 256U;
         DeviceBuffer ring(stride * copies);
         ring.fill_async(0x35, device.stream);
-        for (const int tokens : {3, 6, 8, 16, 32, 40, 64, 80}) {
+        for (const int tokens : {3, 6, 8, 16, 32, 40, 64, 80, 512, 2048, 8192}) {
+            if (tokens > 96 && shape->n == kHead.n) continue;
             DeviceBuffer x_buf(static_cast<std::size_t>(tokens) * shape->k * 2U);
             x_buf.fill_async(0x35, device.stream);
             const Tensor x(x_buf.data(), DType::BF16, {shape->k, tokens});
