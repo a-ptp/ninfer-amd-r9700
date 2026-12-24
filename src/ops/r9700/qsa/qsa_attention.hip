@@ -23,7 +23,9 @@ using F8 = float __attribute__((ext_vector_type(8)));
 
 // Prefill panels attend in groups of neighbouring queries, which select mostly the same blocks:
 // each selected block is unpacked once a group, and the queries fill the 16-row WMMA fragments.
-constexpr int kJoin = 16, kJoinMinWidth = 64;
+// Deep in a context the neighbours select fewer blocks in common and separate attention is faster,
+// as it is for panels too narrow to fill the device with groups.
+constexpr int kJoin = 16, kJoinMinWidth = 1024, kJoinMaxVisible = 16384;
 constexpr int kJoinPanel  = 4096;    // queries a launch, which bounds the merged lists
 constexpr int kJoinBlocks = 512 + 1; // one query's selected blocks and its incomplete tail
 constexpr int kJoinList   = kJoin * kJoinBlocks;
@@ -56,9 +58,11 @@ Plan plan(int width, int rows, int limit, QsaSelectBudget budget) {
     const int splits = ceil_div(tiles, split_tiles);
     const std::size_t query_bytes = std::size_t(queries) * kHeads * kDim * sizeof(hip_bfloat16);
     const std::size_t partials = splits == 1 ? 0 : std::size_t(queries) * kHeads * splits;
-    const bool join = rows == 1 && width >= kJoinMinWidth && budget == QsaSelectBudget::Blocks512;
+    // The lists count at any limit, so that a workspace sized for a longer context also fits here.
+    const bool joinable = rows == 1 && width >= kJoinMinWidth && budget == QsaSelectBudget::Blocks512;
+    const bool join = joinable && limit <= kJoinMaxVisible;
     const std::size_t lists =
-        join ? std::size_t(ceil_div(std::min(width, kJoinPanel), kJoin)) *
+        joinable ? std::size_t(ceil_div(std::min(width, kJoinPanel), kJoin)) *
                    (kJoinList * sizeof(JoinedBlock) + sizeof(int)) : 0;
     return {split_tiles * kTile, splits, query_bytes,
             query_bytes + partials * (kDim + 2) * sizeof(float) + lists, join};

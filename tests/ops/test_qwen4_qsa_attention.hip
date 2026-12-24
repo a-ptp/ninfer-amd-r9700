@@ -680,7 +680,7 @@ void prefill(hipStream_t s, KvCacheFormat codec) {
 void shared_blocks(hipStream_t s, KvCacheFormat codec) {
     Cache c(s, codec, 8192, 1);
     for (const int first : {3, 5000}) {
-        Panel p(s, c, 75, 1, 8192, Blocks512);
+        Panel p(s, c, 1024, 1, 8192, Blocks512); // the narrowest shared panel, partly active
         p.row(0, 0, first, 70);
         p.stage();
         for (int j = 0; j < 70; ++j) {
@@ -701,7 +701,7 @@ void shared_blocks(hipStream_t s, KvCacheFormat codec) {
         }
         p.attend();
         for (int j = 0; j < 70; ++j) p.check_oracle(j, p.listed(j));
-        for (int j = 70; j < 75; ++j) p.check_empty(j);
+        for (int j : {70, 75, 1023}) p.check_empty(j);
     }
 }
 
