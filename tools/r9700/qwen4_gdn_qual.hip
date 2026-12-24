@@ -18,6 +18,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -760,9 +761,92 @@ void deferred_graph(int current_width, hipStream_t st) {
     }
     std::cout << "captured W" << current_width << " invalid descriptors reported before writes OK\n";
 }
+// Whole-model cost of committing one round: the all-layer fold followed by each layer's record,
+// against prepare + fold-and-record. Every layer owns its state, so no pass runs warm.
+void timing(hipStream_t st) {
+    hipEvent_t begin = nullptr, end = nullptr;
+    HIP_CHECK(hipEventCreate(&begin));
+    HIP_CHECK(hipEventCreate(&end));
+    std::cout << "streams width  record(us)  fold+record(us)  merged(us)  [30 layers, median of 21]\n";
+    for (const int batch : {1, 4, 8, 12}) {
+        for (const int width : {4, 8}) {
+            const LinearAttentionStatePoolSpec spec{Layers, C, 3, Hv, D, D, batch, DType::BF16};
+            LayoutBuilder layout;
+            const auto plan = plan_gdn_replay_records(layout, {Layers, batch, width, C, Hq, Hv, D, D});
+            const auto pool_plan = plan_linear_attention_state_pool(layout, spec);
+            const auto bytes = layout.finish();
+            DeviceArena arena(bytes + (256U << 20));
+            const auto backing = arena.alloc_bytes(bytes);
+            const GdnReplayRecords bank(backing, plan);
+            LinearAttentionStatePool pool(backing, pool_plan);
+            const Inputs in(width, batch);
+            Mixer m(arena, in, width, batch, st);
+            auto slots  = arena.alloc(DType::I32, {batch});
+            auto status = arena.alloc(DType::I32, {batch});
+            auto meta   = arena.alloc(DType::I32, {4, static_cast<int>(kMaximumConcurrency)});
+            std::vector<int> ids(batch);
+            std::iota(ids.begin(), ids.end(), 0);
+            upload(slots, ids, st);
+            HIP_CHECK(hipMemsetAsync(status.data, 0, status.bytes(), st));
+            op::GdnDeferredFoldRows desc{};
+            std::vector<op::GdnReplayFoldRow> rows;
+            const int commit = std::min(3, width);
+            for (int b = 0; b < batch; ++b) {
+                desc.row[b] = {b, commit, b, width};
+                rows.push_back({b, commit});
+            }
+            upload(meta, desc.row, st);
+            for (int l = 0; l < Layers; ++l) {
+                upload(pool.recurrent[l], in.initial, st);
+                upload(pool.conv[l], in.history, st);
+            }
+            op::GdnRecordFold stage{.key = arena.alloc(DType::BF16, {D, Hq, width, batch}),
+                                    .value = arena.alloc(DType::BF16, {D, Hv, width, batch}),
+                                    .gate = arena.alloc(DType::FP32, {2, Hv, width, batch}),
+                                    .initial_state_slots = slots};
+            const auto pass = [&](int form) {
+                if (form == 1) op::gdn_replay_fold(bank, pool.all_layers_view(), rows, st);
+                for (int l = 0; l < Layers; ++l) {
+                    auto r = bank.layer(l, batch);
+                    if (form == 2) {
+                        const op::GdnLayerFold fold{&bank, pool.recurrent[l], pool.conv[l], l,
+                            static_cast<const op::GdnDeferredFoldRows*>(meta.data), batch, status};
+                        op::gdn_replay_prepare_layer(fold, stage, st);
+                    }
+                    op::causal_conv1d_silu_split_record(m.x, m.taps, pool.conv[l], {}, slots, r.conv,
+                                                       m.q, m.k, m.v, st);
+                    op::gated_delta_net_replay_record(m.query(), m.key(), m.value(), m.g, m.beta,
+                                                     scale, pool.recurrent[l], {}, slots, r.key,
+                                                     r.value, r.gate, m.out, st, nullptr, nullptr, {},
+                                                     form == 2 ? &stage : nullptr);
+                }
+            };
+            std::array<std::vector<float>, 3> times;
+            for (int n = 0; n < 24; ++n) {
+                for (int form = 0; form < 3; ++form) {
+                    HIP_CHECK(hipEventRecord(begin, st));
+                    pass(form);
+                    HIP_CHECK(hipEventRecord(end, st));
+                    HIP_CHECK(hipEventSynchronize(end));
+                    float ms = 0;
+                    HIP_CHECK(hipEventElapsedTime(&ms, begin, end));
+                    if (n >= 3) times[form].push_back(1000 * ms);
+                }
+            }
+            std::cout << batch << ' ' << width;
+            for (auto& t : times) {
+                std::ranges::sort(t);
+                std::cout << "  " << t[t.size() / 2];
+            }
+            std::cout << '\n';
+        }
+    }
+    (void)hipEventDestroy(begin);
+    (void)hipEventDestroy(end);
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         int ordinal = 0;
         HIP_CHECK(hipGetDevice(&ordinal));
@@ -772,6 +856,11 @@ int main() {
             throw std::runtime_error("requires a wave32 gfx1201 device");
         }
         Stream stream;
+        if (argc == 2 && std::string_view(argv[1]) == "--timing") {
+            timing(stream.s);
+            return 0;
+        }
+        if (argc != 1) throw std::invalid_argument("usage: [--timing]");
         prefill(stream.s);
         std::cout << "prefill, split history, step and sigmoid gated RMSNorm OK\n";
         query_overflow(stream.s);
