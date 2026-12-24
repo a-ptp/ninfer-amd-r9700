@@ -97,10 +97,8 @@ struct ScratchLayout {
 
 using Bf16 = hip_bfloat16;
 
-// The device's own exp2 and reciprocal, each within one ulp: every use is rounded to 16 bits or
-// scales such a value. exp2 of a large argument is Inf, whose reciprocal is the exact limit 0.
 __device__ __forceinline__ float sigmoid(float x) {
-    return __builtin_amdgcn_rcpf(1.0F + __builtin_amdgcn_exp2f(x * -0x1.715476p+0F));
+    return __frcp_rn(1.0F + __expf(-x));
 }
 
 // Preserve both result VGPRs explicitly: ROCm 10 can mis-lower the packed
