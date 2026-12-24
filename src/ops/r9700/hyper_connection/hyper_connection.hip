@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace {
@@ -20,10 +21,10 @@ constexpr int S = kHyperConnectionStreams;
 constexpr int R = kQwen4HyperConnection.rank;
 constexpr int kWave = 32;
 constexpr int kCompactLimit = 2;
-constexpr int kChunk = 1024;
+constexpr int kChunk = 2048;
 constexpr int kSmallWmmaLimit = 96;
 constexpr int kSmallDownSplits = 16;
-constexpr int kLargeDownSplits = 8;
+constexpr int kLargeDownSplits = 4;
 constexpr int kCompactDownThreads = 256;
 
 struct Fp8 {
@@ -408,8 +409,14 @@ __device__ __forceinline__ B16x8 widen_codes(U32x2 code) {
                                            widen_pair<false>(code[1]), widen_pair<true>(code[1])}));
 }
 
+// Compact widths carry each activation as a rounded value plus its rounding error, two products a
+// fragment. Prefill widths round once to the operand type, like the dense projections.
 struct Accumulator {
     F32x8 dot{};
+
+    __device__ __forceinline__ void project(B16x8 a, B16x8 w) {
+        dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, w, dot);
+    }
 
     __device__ __forceinline__ void project(Split16 a, B16x8 w) {
         dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a.hi, w, dot);
@@ -436,6 +443,10 @@ __device__ __forceinline__ F16x8 half_codes(U32x2 code) {
 struct HalfAccumulator {
     F32x8 dot{};
 
+    __device__ __forceinline__ void project(B16x8 a, F16x8 w) {
+        dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(F16x8, a), w, dot);
+    }
+
     __device__ __forceinline__ void project(Split16 a, F16x8 w) {
         dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(F16x8, a.hi), w, dot);
         dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(F16x8, a.lo), w, dot);
@@ -444,16 +455,19 @@ struct HalfAccumulator {
     __device__ __forceinline__ F32x8 sum() const { return dot; }
 };
 
-template <int Tiles>
+template <int Splits>
+using Operand = std::conditional_t<Splits == kLargeDownSplits, B16x8, Split16>;
+
+template <int Tiles, class Input = Split16>
 struct DownShared {
     B16x8 weights[64][9];
-    Split16 inputs[Tiles * 16][9];
+    Input inputs[Tiles * 16][9];
 };
 
 // Weight and norm reads do not depend on the residual: Ahead issues all of them, then
 // calls ready() (the one-launch form waits there), then issues all residual reads.
 template <int Tiles, int Splits, bool Ahead, class Ready>
-__device__ __forceinline__ void down_body(DownShared<Tiles>& shared, unsigned block,
+__device__ __forceinline__ void down_body(DownShared<Tiles, Operand<Splits>>& shared, unsigned block,
                                           const Bf16* residual, const Bf16* norm, Fp8 down,
                                           const Bf16* write, float* partial, float* inverse,
                                           float* write_partial, unsigned tokens, const Ready& ready) {
@@ -527,7 +541,7 @@ __device__ __forceinline__ void down_body(DownShared<Tiles>& shared, unsigned bl
 #pragma unroll
         for (unsigned q = 0; q < Inputs; ++q) {
             const unsigned i = tid + q * 128;
-            Split16 packed{};
+            Operand<Splits> packed{};
             if (first + i / Stride < tokens) {
                 const auto r = __builtin_bit_cast(Bf16Word, state[slot][q]);
                 const auto g = __builtin_bit_cast(Bf16Word, gamma[slot][q]);
@@ -536,8 +550,12 @@ __device__ __forceinline__ void down_body(DownShared<Tiles>& shared, unsigned bl
                     const float v = float(r.elems[e]);
                     short hi, lo;
                     split(fmaf(v, float(g.elems[e]), v), hi, lo);
-                    packed.hi[e] = hi;
-                    packed.lo[e] = lo;
+                    if constexpr (Splits == kLargeDownSplits) {
+                        packed[e] = hi;
+                    } else {
+                        packed.hi[e] = hi;
+                        packed.lo[e] = lo;
+                    }
                 }
             }
             inputs[i / Stride][i % Stride] = packed;
@@ -574,7 +592,7 @@ __global__ __launch_bounds__(128) void down_wmma(const Bf16* residual, const Bf1
                                                   Fp8 down, const Bf16* write, float* partial,
                                                   float* inverse, float* write_partial,
                                                   unsigned tokens) {
-    __shared__ DownShared<Tiles> shared;
+    __shared__ DownShared<Tiles, Operand<Splits>> shared;
     down_body<Tiles, Splits, Splits == kSmallDownSplits>(shared, blockIdx.x, residual, norm, down, write, partial, inverse,
                              write_partial, tokens, [] {});
 }
@@ -587,7 +605,7 @@ struct FinishShared {
 template <int Splits>
 __device__ __forceinline__ void finish_body(FinishShared& shared, unsigned t, unsigned tokens,
                                             Fp8 down, const float* partial, const float* inverse,
-                                            const float* write_partial, Split16* latent,
+                                            const float* write_partial, Operand<Splits>* latent,
                                             int* latent_exponent, float* scale) {
     const unsigned j = threadIdx.x % kWave;
     if (t >= tokens) {
@@ -632,7 +650,9 @@ __device__ __forceinline__ void finish_body(FinishShared& shared, unsigned t, un
     const auto* hi = reinterpret_cast<const B16x8*>(stage[0]);
     const auto* lo = reinterpret_cast<const B16x8*>(stage[1]);
     __syncthreads();
-    latent[(t / 16 * (R / 8) + j) * 16 + t % 16] = {hi[j], lo[j]};
+    auto& slot = latent[(t / 16 * (R / 8) + j) * 16 + t % 16];
+    if constexpr (Splits == kLargeDownSplits) slot = hi[j];
+    else slot = {hi[j], lo[j]};
     if (scale && j < S) {
         float v = 0.0F;
 #pragma unroll
@@ -645,7 +665,7 @@ __device__ __forceinline__ void finish_body(FinishShared& shared, unsigned t, un
 template <int Splits>
 __global__ __launch_bounds__(32) void finish_down(Fp8 down, const float* partial,
                                                   const float* inverse, const float* write_partial,
-                                                  Split16* latent, int* latent_exponent,
+                                                  Operand<Splits>* latent, int* latent_exponent,
                                                   float* scale) {
     __shared__ FinishShared shared;
     finish_body<Splits>(shared, blockIdx.x, gridDim.x, down, partial, inverse, write_partial, latent,
@@ -659,10 +679,10 @@ struct UpShared {
 
 // A wave owns one stream of 16 features. Keep gates private and exchange only
 // their FP32 products for the four-stream mix, then round once at the output.
-template <int Tiles, class Ready>
+template <int Tiles, class Latent, class Ready>
 __device__ __forceinline__ void up_body(UpShared<Tiles>& shared, unsigned feature_block,
                                         unsigned token_block, const Bf16* residual, const Bf16* norm,
-                                        Fp8 up, const Split16* latent, const float* inverse,
+                                        Fp8 up, const Latent* latent, const float* inverse,
                                         const int* latent_exponent, Bf16* x, unsigned tokens,
                                         const Ready& ready) {
     auto& mix = shared.mix;
@@ -692,7 +712,7 @@ __device__ __forceinline__ void up_body(UpShared<Tiles>& shared, unsigned featur
             for (int tile = 0; tile < Tiles; ++tile) {
                 const unsigned t = first + tile * 16 + axis;
                 const auto a = t < tokens ? latent[(t / 16 * (R / 8) + k / 8) * 16 + t % 16]
-                                          : Split16{};
+                                          : Latent{};
                 acc[tile].project(a, w);
             }
         }
@@ -734,9 +754,9 @@ __device__ __forceinline__ void up_body(UpShared<Tiles>& shared, unsigned featur
     }
 }
 
-template <int Tiles>
+template <int Tiles, class Latent>
 __global__ __launch_bounds__(128) void up_wmma(const Bf16* residual, const Bf16* norm, Fp8 up,
-                                                const Split16* latent, const float* inverse,
+                                                const Latent* latent, const float* inverse,
                                                 const int* latent_exponent, Bf16* x, unsigned tokens) {
     __shared__ UpShared<Tiles> shared;
     up_body<Tiles>(shared, blockIdx.x, blockIdx.y, residual, norm, up, latent, inverse,
@@ -888,7 +908,7 @@ void launch_compact(const Bf16* residual, const Bf16* norm, Fp8 down, Fp8 up, co
 template <int Tiles, int Splits>
 void launch_wmma(const Bf16* residual, const Bf16* norm, Fp8 down, Fp8 up, const Bf16* write,
                  Bf16* x, float* scale, float* scratch, unsigned count, hipStream_t stream) {
-    auto* latent = reinterpret_cast<Split16*>(scratch);
+    auto* latent = reinterpret_cast<Operand<Splits>*>(scratch);
     auto* partial = reinterpret_cast<float*>(latent + ((count + 15) / 16 * 16) * (R / 8));
     auto* inverse = partial + count * Splits * R;
     auto* write_partial = inverse + count * S;
@@ -910,7 +930,7 @@ void launch_read(const Bf16* residual, const Bf16* norm, Fp8 down, Fp8 up, const
     else if (count == 2) launch_compact<2>(residual, norm, down, up, write, x, scale, scratch, stream);
     else if (count <= 16) launch_wmma<1, kSmallDownSplits>(residual, norm, down, up, write, x, scale, scratch, count, stream);
     else if (count <= kSmallWmmaLimit) launch_wmma<2, kSmallDownSplits>(residual, norm, down, up, write, x, scale, scratch, count, stream);
-    else launch_wmma<2, kLargeDownSplits>(residual, norm, down, up, write, x, scale, scratch, count, stream);
+    else launch_wmma<4, kLargeDownSplits>(residual, norm, down, up, write, x, scale, scratch, count, stream);
     HIP_CHECK(hipGetLastError());
 }
 
