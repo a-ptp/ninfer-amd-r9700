@@ -567,7 +567,7 @@ void check_inject_read(const DeviceContext& device, const Fixture& f, int tokens
         if (timing && !final_read) {
             // Zero gains keep the residual fixed over the repeats; chain them in one graph.
             const std::vector<float> zero(gain.size(), 0.0F);
-            constexpr int repeats = 40;
+            const int repeats = tokens > 96 ? 8 : 40;
             std::array<float, 2> us{};
             for (const bool fused : {false, true}) {
                 DecodeGraphDefinition timed;
@@ -713,10 +713,10 @@ void qwen4_hyper_connection_panel(const DeviceContext& device, bool full_chunk,
                                  void (*check_before_timing)()) {
     check_sparse_cases(device);
     const Fixture fixture;
-    for (int tokens : {1, 3, 4, 5, 8, 15, 16, 17, 24, 32, 33, 56, 64, 96, 97})
+    for (int tokens : {1, 3, 4, 5, 8, 15, 16, 17, 24, 32, 33, 56, 64, 96, 97, 1000, 2050, 2748, 4096})
         check_inject_read(device, fixture, tokens, false);
     if (check_before_timing)
-        for (int tokens : {3, 6, 8, 16, 24, 32, 64}) check_inject_read(device, fixture, tokens, true);
+        for (int tokens : {3, 6, 8, 16, 24, 32, 64, 544, 4096}) check_inject_read(device, fixture, tokens, true);
     for (int tokens : {1, 2, 3, 4, 5, 8, 12, 16, 17, 24, 48, 96, 97, 257, 1000, 1025, 1027, 4096})
         run_case(device, fixture, tokens, check_before_timing);
     if (full_chunk) run_case(device, fixture, 16384, check_before_timing);

@@ -97,8 +97,10 @@ struct ScratchLayout {
 
 using Bf16 = hip_bfloat16;
 
+// The device's own exp2 and reciprocal, each within one ulp: every use is rounded to 16 bits or
+// scales such a value. exp2 of a large argument is Inf, whose reciprocal is the exact limit 0.
 __device__ __forceinline__ float sigmoid(float x) {
-    return __frcp_rn(1.0F + __expf(-x));
+    return __builtin_amdgcn_rcpf(1.0F + __builtin_amdgcn_exp2f(x * -0x1.715476p+0F));
 }
 
 // Preserve both result VGPRs explicitly: ROCm 10 can mis-lower the packed
@@ -179,9 +181,10 @@ __device__ __forceinline__ float4 dot16(uint4 w, const float4* x) {
 
 // The side blocks publish per-stream RMS and optional write dots within the
 // matrix dispatch. They never share memory or synchronization with its tiles.
-template <int Threads>
-__device__ void prepare_meta(const Bf16* residual, const Bf16* norm, const Bf16* write,
-                             float* inverse, float* write_partial, unsigned ts) {
+// load(i) returns the eight values at i of the flat residual.
+template <int Threads, class Load>
+__device__ __forceinline__ void prepare_meta(const Load& load, const Bf16* norm, const Bf16* write,
+                                             float* inverse, float* write_partial, unsigned ts) {
     __shared__ float sums[1 + S][Threads / kWave];
     const unsigned j = threadIdx.x;
     const unsigned s = ts % S;
@@ -192,7 +195,7 @@ __device__ void prepare_meta(const Bf16* residual, const Bf16* norm, const Bf16*
 #pragma unroll
     for (int q = 0; q < H / (Threads * 8); ++q) {
         const unsigned d = k + q * Threads * 8;
-        const auto r = __builtin_bit_cast(Bf16Word, *reinterpret_cast<const uint4*>(residual + t * F + d));
+        const Bf16Word r = load(std::size_t(t) * F + d);
 #pragma unroll
         for (int e = 0; e < 8; ++e) squares = fmaf(float(r.elems[e]), float(r.elems[e]), squares);
         if (write) {
@@ -233,6 +236,34 @@ __device__ void prepare_meta(const Bf16* residual, const Bf16* norm, const Bf16*
         for (int w = 0; w < Threads / kWave; ++w) sum += sums[j + 1][w];
         write_partial[ts * S + j] = sum;
     }
+}
+
+template <int Threads>
+__device__ void prepare_meta(const Bf16* residual, const Bf16* norm, const Bf16* write,
+                             float* inverse, float* write_partial, unsigned ts) {
+    prepare_meta<Threads>([&](std::size_t i) {
+        return __builtin_bit_cast(Bf16Word, *reinterpret_cast<const uint4*>(residual + i));
+    }, norm, write, inverse, write_partial, ts);
+}
+
+// Inject in place and derive the next read's side values from the stored result, so that a wide
+// read does not load the whole residual once more for them.
+__global__ __launch_bounds__(128) void inject_meta_kernel(Bf16* residual, const Bf16* block_output,
+                                                          const float* write_scale, const Bf16* norm,
+                                                          const Bf16* write, float* inverse,
+                                                          float* write_partial) {
+    const unsigned ts = blockIdx.x;
+    const float scale = write_scale[ts];
+    prepare_meta<128>([&](std::size_t i) {
+        auto value = __builtin_bit_cast(Bf16Word, *reinterpret_cast<const uint4*>(residual + i));
+        const auto output = __builtin_bit_cast(
+            Bf16Word, *reinterpret_cast<const uint4*>(block_output + std::size_t(ts / S) * H + i % H));
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+            value.elems[e] = Bf16(fmaf(scale, float(output.elems[e]), float(value.elems[e])));
+        *reinterpret_cast<uint4*>(residual + i) = __builtin_bit_cast(uint4, value);
+        return value;
+    }, norm, write, inverse, write_partial, ts);
 }
 
 // A wave owns one row, with vectorized 16-byte code loads. Transpose the
@@ -905,16 +936,23 @@ void launch_compact(const Bf16* residual, const Bf16* norm, Fp8 down, Fp8 up, co
         residual, norm, down, up, scratch, inverse, write_partial, x, scale);
 }
 
+// output, when present, is injected with the current scales before the read replaces them.
 template <int Tiles, int Splits>
 void launch_wmma(const Bf16* residual, const Bf16* norm, Fp8 down, Fp8 up, const Bf16* write,
-                 Bf16* x, float* scale, float* scratch, unsigned count, hipStream_t stream) {
+                 Bf16* x, float* scale, float* scratch, unsigned count, hipStream_t stream,
+                 const Bf16* output = nullptr, const float* inject_scale = nullptr) {
     auto* latent = reinterpret_cast<Operand<Splits>*>(scratch);
     auto* partial = reinterpret_cast<float*>(latent + ((count + 15) / 16 * 16) * (R / 8));
     auto* inverse = partial + count * Splits * R;
     auto* write_partial = inverse + count * S;
     auto* latent_exponent = reinterpret_cast<int*>(write_partial + count * S * S);
     const unsigned tiles = (count + Tiles * 16 - 1) / (Tiles * 16);
-    down_wmma<Tiles, Splits><<<R / 64 * tiles * Splits + count * S, 128, 0, stream>>>(
+    if (output != nullptr) {
+        inject_meta_kernel<<<count * S, 128, 0, stream>>>(const_cast<Bf16*>(residual), output, inject_scale,
+                                                          norm, write, inverse, write_partial);
+        HIP_CHECK(hipGetLastError());
+    }
+    down_wmma<Tiles, Splits><<<R / 64 * tiles * Splits + (output == nullptr ? count * S : 0), 128, 0, stream>>>(
         residual, norm, down, write, partial, inverse, write_partial, count);
     HIP_CHECK(hipGetLastError());
     finish_down<Splits><<<count, 32, 0, stream>>>(down, partial, inverse, write_partial, latent, latent_exponent, scale);
@@ -997,20 +1035,21 @@ void hyper_connection_inject_read(Tensor& residual, const Tensor& block_output,
                                   Tensor& write_scale, DeviceSpan chain, WorkspaceArena& workspace,
                                   hipStream_t stream) {
     const int tokens = residual.ne[2];
-    if (tokens <= kCompactLimit || tokens > kSmallWmmaLimit) {
+    const bool wide = tokens > kSmallWmmaLimit;
+    if (tokens <= kCompactLimit) {
         hyper_connection_inject(residual, block_output, write_scale, residual, stream);
         hyper_connection_read(residual, weights, x, write_scale, workspace, stream);
         return;
     }
     const bool write = weights.write.data != nullptr;
-    require(chain.bytes >= kHyperConnectionChainBytes, "hyper_connection_inject_read: chain storage");
+    require(wide || chain.bytes >= kHyperConnectionChainBytes, "hyper_connection_inject_read: chain storage");
     std::array<Range, 9> views{tensor_range(residual, DType::BF16, H, S, tokens),
                                tensor_range(weights.norm, DType::BF16, F, 1),
                                fp8_range(weights.down, R, F), fp8_range(weights.up, F, R),
                                tensor_range(x, DType::BF16, H, tokens),
                                tensor_range(block_output, DType::BF16, H, tokens),
                                tensor_range(write_scale, DType::FP32, S, tokens),
-                               range(chain.data, kHyperConnectionChainBytes)};
+                               wide ? Range{} : range(chain.data, kHyperConnectionChainBytes)};
     if (write) views[8] = tensor_range(weights.write, DType::BF16, F, S);
     for (std::size_t i = 0; i < views.size(); ++i)
         for (std::size_t j = 0; j < i; ++j)
@@ -1020,6 +1059,33 @@ void hyper_connection_inject_read(Tensor& residual, const Tensor& block_output,
     const Range scratch_range = range(scratch.data, scratch.bytes);
     for (auto view : views)
         require(!overlaps(view, scratch_range), "hyper_connection_inject_read: scratch overlaps a view");
+    if (wide) {
+        // Slice by slice, so that a slice's residual is still cached when it is read.
+        auto* scales = static_cast<float*>(write_scale.data);
+        for (int begin = 0; begin < tokens; begin += kChunk) {
+            const auto offset = static_cast<std::size_t>(begin);
+            const int count = std::min(kChunk, tokens - begin);
+            auto* state = static_cast<Bf16*>(residual.data) + offset * F;
+            const auto* output = bf16(block_output) + offset * H;
+            auto* mixed = static_cast<Bf16*>(x.data) + offset * H;
+            auto* next = write ? scales + offset * S : nullptr;
+            auto* storage = static_cast<float*>(scratch.data);
+            if (count > kSmallWmmaLimit) {
+                launch_wmma<4, kLargeDownSplits>(state, bf16(weights.norm), planes(weights.down),
+                                                 planes(weights.up), bf16(weights.write), mixed, next, storage,
+                                                 count, stream, output, scales + offset * S);
+            } else { // a short last slice reads with the compact kernels
+                inject_kernel<<<dim3(count, S), 256, 0, stream>>>(
+                    reinterpret_cast<const uint4*>(state), reinterpret_cast<const uint4*>(output),
+                    scales + offset * S, reinterpret_cast<uint4*>(state), count);
+                HIP_CHECK(hipGetLastError());
+                launch_read(state, bf16(weights.norm), planes(weights.down), planes(weights.up),
+                            bf16(weights.write), mixed, next, storage, count, stream);
+            }
+            HIP_CHECK(hipGetLastError());
+        }
+        return;
+    }
     ChainArgs a{};
     a.chain = static_cast<Chain*>(chain.data);
     a.residual = static_cast<Bf16*>(residual.data);
