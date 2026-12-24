@@ -21,9 +21,23 @@ constexpr int kAlign = 256;
 using H8 = short __attribute__((ext_vector_type(8)));
 using F8 = float __attribute__((ext_vector_type(8)));
 
+// Prefill panels attend in groups of neighbouring queries, which select mostly the same blocks:
+// each selected block is unpacked once a group, and the queries fill the 16-row WMMA fragments.
+constexpr int kJoin = 16, kJoinMinWidth = 64;
+constexpr int kJoinPanel  = 4096;    // queries a launch, which bounds the merged lists
+constexpr int kJoinBlocks = 512 + 1; // one query's selected blocks and its incomplete tail
+constexpr int kJoinList   = kJoin * kJoinBlocks;
+
+// One block of a group's merged list: ascending ids, and a bit for each query that selected it.
+struct JoinedBlock {
+    int id;
+    unsigned queries;
+};
+
 struct Plan {
     int split_slots, splits;
     std::size_t query_bytes, bytes;
+    bool join;
 };
 
 constexpr int ceil_div(int n, int d) { return (n + d - 1) / d; }
@@ -42,8 +56,12 @@ Plan plan(int width, int rows, int limit, QsaSelectBudget budget) {
     const int splits = ceil_div(tiles, split_tiles);
     const std::size_t query_bytes = std::size_t(queries) * kHeads * kDim * sizeof(hip_bfloat16);
     const std::size_t partials = splits == 1 ? 0 : std::size_t(queries) * kHeads * splits;
+    const bool join = rows == 1 && width >= kJoinMinWidth && budget == QsaSelectBudget::Blocks512;
+    const std::size_t lists =
+        join ? std::size_t(ceil_div(std::min(width, kJoinPanel), kJoin)) *
+                   (kJoinList * sizeof(JoinedBlock) + sizeof(int)) : 0;
     return {split_tiles * kTile, splits, query_bytes,
-            query_bytes + partials * (kDim + 2) * sizeof(float)};
+            query_bytes + partials * (kDim + 2) * sizeof(float) + lists, join};
 }
 
 struct Columns {
@@ -679,6 +697,280 @@ attention_nvfp4(Columns c, Planes p, const hip_bfloat16* query, int split_slots,
     }
 }
 
+// Query `token`'s visible slots, or zero when it publishes nothing.
+__device__ __forceinline__ int selected_slots(Columns c, int token) {
+    return token < c.width && c.results[0].status == 0 && token < c.results[0].count ? c.counts[token] : 0;
+}
+
+// An element belongs to the first list that holds it; its position in the merged list is the
+// number of such owners below it, summed over the lists.
+__global__ __launch_bounds__(512) void join_blocks(Columns c, JoinedBlock* lists, int* sizes, int begin) {
+    constexpr int kLanes = 512, kChunk = ceil_div(kJoinList, kLanes);
+    __shared__ int blocks[kJoinList];
+    __shared__ int size[kJoin];
+    __shared__ unsigned short owned[kJoinList + 1], sums[2][kLanes];
+    const int thread = static_cast<int>(threadIdx.x), group = static_cast<int>(blockIdx.x);
+    const int query = begin + group * kJoin;
+    if (thread < kJoin)
+        size[thread] = min(ceil_div(selected_slots(c, query + thread), kBlock), kJoinBlocks);
+    __syncthreads();
+    for (int i = thread; i < kJoinList; i += kLanes) {
+        const int q = i / kJoinBlocks, rank = i % kJoinBlocks;
+        if (rank < size[q]) blocks[i] = ids_for(c, query + q)[rank * kBlock];
+    }
+    __syncthreads();
+    const auto lower = [&](int q, int id) {
+        int lo = 0, hi = size[q];
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (blocks[q * kJoinBlocks + mid] < id) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    };
+    const auto holds = [&](int q, int at, int id) {
+        return at < size[q] && blocks[q * kJoinBlocks + at] == id;
+    };
+    // Exclusive owner counts over the concatenated lists: each thread's chunk, then a scan.
+    unsigned own = 0;
+    for (int j = 0; j < kChunk; ++j) {
+        const int i = thread * kChunk + j, q = i / kJoinBlocks;
+        bool mine = i < kJoinList && i % kJoinBlocks < size[q];
+        for (int p = 0; mine && p < q; ++p) mine = !holds(p, lower(p, blocks[i]), blocks[i]);
+        own |= static_cast<unsigned>(mine) << j;
+    }
+    const int count = __popc(own);
+    int side = 0;
+    sums[0][thread] = static_cast<unsigned short>(count);
+    __syncthreads();
+    for (int d = 1; d < kLanes; d *= 2, side ^= 1) {
+        sums[side ^ 1][thread] = sums[side][thread] + (thread >= d ? sums[side][thread - d] : 0);
+        __syncthreads();
+    }
+    const int below = sums[side][thread] - count;
+    for (int j = 0; j < kChunk; ++j) {
+        const int i = thread * kChunk + j;
+        if (i <= kJoinList) owned[i] = static_cast<unsigned short>(below + __popc(own & ((1U << j) - 1U)));
+    }
+    if (thread == 0) sizes[group] = sums[side][kLanes - 1];
+    __syncthreads();
+    for (int j = 0; j < kChunk; ++j) {
+        if ((own >> j & 1U) == 0) continue;
+        const int id = blocks[thread * kChunk + j];
+        unsigned queries = 0;
+        int position = 0;
+        for (int q = 0; q < kJoin; ++q) {
+            const int at = lower(q, id);
+            position += owned[q * kJoinBlocks + at] - owned[q * kJoinBlocks];
+            queries |= static_cast<unsigned>(holds(q, at, id)) << q;
+        }
+        lists[std::size_t(group) * kJoinList + position] = {id, queries};
+    }
+}
+
+constexpr int kJoinWaves = kJoin * kGroup / 16, kJoinThreads = kJoinWaves * kWave;
+constexpr int kJoinTile = 32, kTileBlocks = kJoinTile / kBlock;
+
+struct JoinedTile {
+    struct Meta {
+        int row[kTileBlocks]; // physical token of the block, or -1
+        int id[kTileBlocks];
+        unsigned queries[kTileBlocks];
+    } meta[2]; // this tile and the next
+    alignas(16) short keys[kJoinTile][kDim + 8];   // [token][feature]
+    alignas(16) short values[kDim][kJoinTile + 8]; // [feature][token]
+};
+
+// attention_nvfp4 for a group of queries on one KV head. Every wave owns two queries' eight heads
+// over all features, so scores and probabilities stay in its registers; the unpacked tile is
+// shared. A wave skips sixteen tokens that neither of its queries sees.
+__global__ void __launch_bounds__(kJoinThreads)
+attention_joined(Columns c, Planes p, const hip_bfloat16* query, const JoinedBlock* lists,
+                 const int* sizes, hip_bfloat16* out, int begin) {
+    constexpr float kFloor = -3.0e38F; // finite, so that an unseen tile leaves a row's state alone
+    constexpr float kGrow  = 8.0F;     // probabilities may exceed one by exp(kGrow) before a rescale
+    const int group = static_cast<int>(blockIdx.x), kv = static_cast<int>(blockIdx.y);
+    const int thread = static_cast<int>(threadIdx.x), lane = thread % kWave;
+    const int wave = __builtin_amdgcn_readfirstlane(thread / kWave);
+    const int axis = lane % 16, half = lane / 16;
+    const int member = wave * 2 + axis / kGroup, token = begin + group * kJoin + member;
+    const int blocks = c.results[0].status == 0 ? sizes[group] : 0;
+    const int visible = selected_slots(c, token) != 0 ? c.slots[token] + 1 : 0;
+    const std::size_t head = (std::size_t(token) * kKv + kv) * kGroup + axis % kGroup;
+    __shared__ JoinedTile t;
+    __shared__ int horizon; // slots any query of the group sees
+    const int* table = table_for(c, c.lanes[0]);
+    const JoinedBlock* list = lists + std::size_t(group) * kJoinList;
+    H8 q[kGroups]{};
+    if (visible > 0) {
+        const auto* source = reinterpret_cast<const H8*>(query + head * kDim) + half;
+#pragma unroll
+        for (int g = 0; g < kGroups; ++g) q[g] = source[2 * g];
+    }
+    if (thread == 0) horizon = 0;
+    __syncthreads();
+    if (lane % kGroup == 0 && half == 0) atomicMax(&horizon, visible);
+
+    JoinedBlock next{};
+    int next_page = -1;
+    const auto translate = [&](int tile) {
+        const int i = tile * kTileBlocks + thread;
+        next_page = -1;
+        if (thread < kTileBlocks && i < blocks) {
+            next      = list[i];
+            next_page = table[next.id / kPage];
+        }
+    };
+    const auto publish = [&](int tile) {
+        if (thread < kTileBlocks) {
+            auto& m = t.meta[tile & 1];
+            m.row[thread]     = next_page < 0 ? -1 : next_page * kPage + next.id % kPage;
+            m.id[thread]      = next.id;
+            m.queries[thread] = next_page < 0 ? 0U : next.queries;
+        }
+    };
+    // Keys: lane j of a quad reads four tokens of one packed column, and the quad transposes to
+    // eight features of token j. Values: lane j reads 32 features of token j, and the quad
+    // transposes to the block's four tokens of eight features.
+    constexpr int kKeyItems = kJoinTile * kDim / 8 / kJoinThreads;
+    static_assert(kJoinTile * kColumns / 16 == kJoinThreads);
+    const int quad = thread / 4, member_token = thread % 4;
+    unsigned key[kKeyItems], key_scale[kKeyItems], value_scale;
+    U4 packed;
+    const auto fetch = [&](int tile) {
+        const auto& m = t.meta[tile & 1];
+#pragma unroll
+        for (int i = 0; i < kKeyItems; ++i) {
+            const int item = quad + i * (kJoinThreads / 4), columns = item / kTileBlocks;
+            const int row = m.row[item % kTileBlocks];
+            key[i] = key_scale[i] = 0;
+            if (row >= 0) {
+                const auto page  = static_cast<std::size_t>(row / kPage + c.pages * kv);
+                const int offset = row % kPage;
+                key[i] = *reinterpret_cast<const unsigned*>(
+                    p.k + kPage * (page * kColumns + columns * 4 + member_token) + offset);
+                key_scale[i] = p.ks[kPage * (page * kGroups + columns / 2) + offset + member_token];
+            }
+        }
+        const int row = m.row[quad % kTileBlocks];
+        packed      = {};
+        value_scale = 0;
+        // Bytes past the group's horizon are unwritten: they must not reach a zero probability.
+        if (row >= 0 && m.id[quad % kTileBlocks] + member_token < horizon) {
+            const int r = row + member_token, chunk = quad / kTileBlocks;
+            const auto v_row = static_cast<std::size_t>(r % kPage + kPage * (kv + kKv * (r / kPage)));
+            packed      = *reinterpret_cast<const U4*>(p.v + v_row * kColumns + chunk * 16);
+            value_scale = *reinterpret_cast<const unsigned short*>(p.vs + v_row * kGroups + chunk * 2);
+        }
+    };
+    const auto unpack = [&] {
+#pragma unroll
+        for (int i = 0; i < kKeyItems; ++i) {
+            const int item = quad + i * (kJoinThreads / 4);
+            const unsigned bytes = quad_transpose(key[i]);
+            const float scale    = fp8_scale(static_cast<unsigned char>(key_scale[i]));
+            const unsigned low = e2m1_high(bytes & 0x0f0f0f0fU), high = e2m1_high((bytes >> 4U) & 0x0f0f0f0fU);
+            U4 k;
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                k[e] = exact_pair(tq::high_byte_float(low >> (8 * e)) * scale,
+                                  tq::high_byte_float(high >> (8 * e)) * scale);
+            *reinterpret_cast<U4*>(&t.keys[item % kTileBlocks * kBlock + member_token][item / kTileBlocks * 8]) = k;
+        }
+        const int first = quad % kTileBlocks * kBlock, feature = quad / kTileBlocks * 32 + 2 * member_token;
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const unsigned scales = quad_transpose((value_scale >> (8 * g) & 0xffU) * 0x01010101U);
+            float scale[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) scale[j] = fp8_scale(static_cast<unsigned char>(scales >> (8 * j)));
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const unsigned bytes = quad_transpose(packed[2 * g + w]);
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const unsigned v = e2m1_high((bytes >> (4 * n)) & 0x0f0f0f0fU);
+                    const uint2 four = make_uint2(
+                        exact_pair(tq::high_byte_float(v) * scale[0], tq::high_byte_float(v >> 8) * scale[1]),
+                        exact_pair(tq::high_byte_float(v >> 16) * scale[2], tq::high_byte_float(v >> 24) * scale[3]));
+                    *reinterpret_cast<uint2*>(&t.values[feature + 16 * g + 8 * w + n][first]) = four;
+                }
+            }
+        }
+    };
+
+    F8 value[kGroups]{};
+    float reference = kFloor, mass = 0.0F;
+    const int tiles = ceil_div(blocks, kTileBlocks);
+    translate(0);
+    publish(0);
+    translate(1);
+    __syncthreads();
+    if (tiles > 0) fetch(0);
+    for (int tile = 0; tile < tiles; ++tile) {
+        __syncthreads();
+        unpack();
+        publish(tile + 1);
+        translate(tile + 2);
+        __syncthreads();
+        fetch(tile + 1);
+        const auto& m = t.meta[tile & 1];
+#pragma unroll 1
+        for (int part = 0; part < kJoinTile / 16; ++part) {
+            const int first = part * 16 + half * 8;
+            unsigned seen = 0;
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const int block = first / kBlock + b;
+                const int count = m.queries[block] >> member & 1U ? min(max(visible - m.id[block], 0), kBlock) : 0;
+                seen |= ((1U << count) - 1U) << (b * kBlock);
+            }
+            if (__ballot(seen != 0) == 0) continue;
+            F8 score{};
+#pragma unroll
+            for (int g = 0; g < kGroups; ++g)
+                score = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                    *reinterpret_cast<const H8*>(&t.keys[part * 16 + axis][g * 16 + half * 8]), q[g], score);
+            float largest = -INFINITY;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                score[e] = seen >> e & 1U ? score[e] * 0.0625F : -INFINITY;
+                largest  = fmaxf(largest, score[e]);
+            }
+            if (__ballot(largest > reference + kGrow) != 0) {
+                const float raised = fmaxf(reference, fmaxf(largest, __shfl_xor(largest, 16, kWave)));
+                const float alpha  = expf(reference - raised);
+                reference = raised;
+                mass *= alpha;
+#pragma unroll
+                for (int g = 0; g < kGroups; ++g) value[g] *= alpha;
+            }
+            U4 probability;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float a = expf(score[2 * e] - reference), b = expf(score[2 * e + 1] - reference);
+                mass += a + b;
+                probability[e] = static_cast<unsigned short>(bf16(a)) |
+                                 static_cast<unsigned>(static_cast<unsigned short>(bf16(b))) << 16U;
+            }
+#pragma unroll
+            for (int g = 0; g < kGroups; ++g)
+                value[g] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                    *reinterpret_cast<const H8*>(&t.values[g * 16 + axis][first]),
+                    __builtin_bit_cast(H8, probability), value[g]);
+        }
+    }
+    if (token >= c.width) return;
+    mass += __shfl_xor(mass, 16, kWave);
+    const float scale = mass > 0.0F ? 1.0F / mass : 0.0F;
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+            out[head * kDim + g * 16 + half * 8 + e] = hip_bfloat16(value[g][e] * scale);
+    }
+}
+
 template <bool Tq>
 __global__ void merge(const float* partials, const Stats* stats, int splits, hip_bfloat16* out) {
     const int group = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x) % kWave;
@@ -715,7 +1007,18 @@ void launch(Columns c, Planes p, Plan cfg, int queries, const Tensor& q, const T
     hipLaunchKernelGGL((prepare<Tq>), dim3(queries), dim3(kHeads * kWave), 0, stream, c,
                        static_cast<const hip_bfloat16*>(q.data), static_cast<const hip_bfloat16*>(q_norm.data), query);
     HIP_CHECK(hipGetLastError());
-    if (cfg.splits == 1) {
+    if (!Tq && cfg.join) {
+        auto* lists = reinterpret_cast<JoinedBlock*>(static_cast<std::byte*>(scratch.data) + cfg.query_bytes);
+        auto* sizes = reinterpret_cast<int*>(lists + std::size_t(ceil_div(std::min(queries, kJoinPanel), kJoin)) * kJoinList);
+        for (int begin = 0; begin < queries; begin += kJoinPanel) {
+            const int groups = ceil_div(std::min(kJoinPanel, queries - begin), kJoin);
+            hipLaunchKernelGGL(join_blocks, dim3(groups), dim3(512), 0, stream, c, lists, sizes, begin);
+            HIP_CHECK(hipGetLastError());
+            hipLaunchKernelGGL(attention_joined, dim3(groups, kKv), dim3(kJoinThreads), 0, stream, c, p,
+                               query, lists, sizes, dst, begin);
+            HIP_CHECK(hipGetLastError());
+        }
+    } else if (cfg.splits == 1) {
         if constexpr (Tq)
             hipLaunchKernelGGL((attention<true, false>), dim3(queries, kKv), dim3(kThreads), 0, stream,
                                c, p, query, cfg.split_slots, dst, nullptr, nullptr);
