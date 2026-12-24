@@ -42,6 +42,7 @@ Artifacts and model implementation:
 
 - `maintainer/local-development.md`: private host paths, GPU coordination and test prerequisites.
 - `maintainer/upstream-sync.md`: upstream baseline and port dispositions.
+- `maintainer/qwen4-kernel-experiments.md`: Qwen4 kernel changes tried on the R9700, failed ones included, with causes.
 - `maintainer/merging-to-master.md`: full AMD promotion gates for experimental-to-master merges.
 - `maintainer/code-quality.md`: static gates and the gfx1201 device checks (memcheck, initcheck, racecheck).
 - `../tools/bench/README.md`: physical matrix commands, DFlash selection, safe embedded-code extraction, and the selected-P2048 trace/PMC/reconciliation/roofline/static-evidence workflow.
