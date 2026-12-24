@@ -428,6 +428,257 @@ attention(Columns c, Planes p, const hip_bfloat16* query, int split_slots, hip_b
     }
 }
 
+// ---- NVFP4 route -------------------------------------------------------------------------------
+// The same online softmax over the same 64-key tiles as `attention`, organized around the limits
+// measured on gfx1201: the staged V codes stay packed in LDS (12 KiB per tile instead of 40 KiB, so
+// VGPRs and not LDS bound the resident workgroups), one dword read covers four tokens of a selected
+// block, and a tile's K, V and scale reads are all outstanding before its first WMMA.
+
+// dpp8 selectors that swap lanes i and i^S inside every aligned group of four.
+consteval unsigned quad_xor(unsigned s) {
+    unsigned selector = 0;
+    for (unsigned lane = 0; lane < 8; ++lane) selector |= (lane ^ s) << (3 * lane);
+    return selector;
+}
+
+// Lane q of a quad holds column q as four token bytes. Return token q's bytes of columns 0..3.
+// The byte transpose is its own inverse, so it also turns token rows into column words.
+__device__ __forceinline__ unsigned quad_transpose(unsigned word) {
+    const unsigned q  = __lane_id() % 4U;
+    const unsigned x1 = __builtin_amdgcn_mov_dpp8(word, quad_xor(1));
+    const unsigned x2 = __builtin_amdgcn_mov_dpp8(word, quad_xor(2));
+    const unsigned x3 = __builtin_amdgcn_mov_dpp8(word, quad_xor(3));
+    const auto take   = [q](unsigned source, unsigned from) {
+        return ((source >> (8U * q)) & 255U) << (8U * from);
+    };
+    return take(word, q) | take(x1, q ^ 1U) | take(x2, q ^ 2U) | take(x3, q ^ 3U);
+}
+
+// The E2M1 x E4M3 product has at most six significant bits: the BF16 truncation is exact.
+__device__ __forceinline__ unsigned exact_pair(float low, float high) {
+    return __builtin_amdgcn_perm(__builtin_bit_cast(unsigned, high),
+                                 __builtin_bit_cast(unsigned, low), 0x07060302U);
+}
+
+using U4 = unsigned __attribute__((ext_vector_type(4)));
+
+constexpr int kColumns     = kDim / 2;      // packed bytes of one head's token
+constexpr int kColumnPitch = kTile + 8;     // padded against LDS bank strides
+constexpr int kGroups      = kDim / 16;     // E4M3 scale groups
+
+struct PackedTile {
+    int rows[kTile]; // physical token before adding either plane's head stride
+    float logits[kGroup][kTile];
+    alignas(16) short probabilities[kGroup][kTile];
+    alignas(16) unsigned char values[kColumns][kColumnPitch]; // two features per byte
+    alignas(16) unsigned char scales[kGroups][kColumnPitch];
+};
+
+template <bool Split>
+__global__ void __launch_bounds__(kThreads)
+attention_nvfp4(Columns c, Planes p, const hip_bfloat16* query, int split_slots, hip_bfloat16* out,
+                float* partials, Stats* stats) {
+    const int token = static_cast<int>(blockIdx.x), kv = static_cast<int>(blockIdx.y);
+    const int split = static_cast<int>(blockIdx.z), row = token / c.width;
+    const int thread = static_cast<int>(threadIdx.x), wave = thread / kWave, lane = thread % kWave;
+    const int axis = lane % 16, half = lane / 16;
+    const int group = token * kKv + kv;
+    const int part = group * static_cast<int>(gridDim.z) + split;
+    const int begin = split * split_slots;
+    const int end = c.results[row].status == 0 && token % c.width < c.results[row].count
+                        ? min(c.counts[token], begin + split_slots) : 0;
+    if (end <= begin) {
+        if constexpr (Split) {
+            if (thread < kGroup) stats[part * kGroup + thread] = {-INFINITY, 0.0F};
+        } else {
+            for (int i = thread; i < kGroup * kDim; i += kThreads) out[group * kGroup * kDim + i] = {};
+        }
+        return;
+    }
+    __shared__ PackedTile t;
+    __shared__ float maximum[kGroup], mass[kGroup], rescale[kGroup];
+    // The query is read by every tile. Keep its rows in LDS beside the tile.
+    __shared__ alignas(16) short queries[kGroup][kDim];
+    const int* table = table_for(c, c.lanes[row]);
+    const int* ids = ids_for(c, token);
+    {
+        const auto* q = reinterpret_cast<const H8*>(query + group * kGroup * kDim);
+        for (int i = thread; i < kGroup * kDim / 8; i += kThreads)
+            *reinterpret_cast<H8*>(&queries[0][0] + 8 * i) = q[i];
+    }
+    if (thread < kGroup) {
+        maximum[thread] = -INFINITY;
+        mass[thread] = 0.0F;
+    }
+    F8 value[4]{};
+    // One lane per selected block translates it; the lanes of its quad derive their own token.
+    const auto translate = [&](int start) {
+        int first = -1;
+        if (thread < kTile && thread % kBlock == 0 && start + thread < end) {
+            const int id = ids[start + thread];
+            first = table[id / kPage] * kPage + id % kPage;
+        }
+        return first;
+    };
+    int first = translate(begin);
+    for (int start = begin; start < end; start += kTile) {
+        if (thread < kTile && thread % kBlock == 0) {
+#pragma unroll
+            for (int j = 0; j < kBlock; ++j)
+                t.rows[thread + j] = start + thread + j < end ? first + j : -1;
+        }
+        __syncthreads();
+        first = start + kTile < end ? translate(start + kTile) : -1;
+
+        // Keys: lane q of the quad reads four tokens of packed column 4*k+q, then the quad
+        // transposes. A partial block may own bytes past the visible prefix; its tokens are masked.
+        const int rank = wave * 16 + axis, physical = t.rows[rank];
+        const int block_row = t.rows[rank & ~(kBlock - 1)];
+        const bool live = physical >= 0;
+        unsigned key[kGroups]{}, key_scale[kGroups]{};
+        if (block_row >= 0) {
+            const auto page = static_cast<std::size_t>(block_row / kPage + c.pages * kv);
+            const int offset = block_row % kPage;
+            const auto* codes = p.k + kPage * (page * kColumns + 4 * half + axis % 4) + offset;
+            const auto* scale = p.ks + kPage * (page * kGroups) + offset + axis % 4;
+#pragma unroll
+            for (int g = 0; g < kGroups; ++g) {
+                key[g] = *reinterpret_cast<const unsigned*>(codes + g * 8 * kPage);
+                key_scale[g] = scale[g * kPage];
+            }
+        }
+        // Values: a lane reads 32 features of one token; the quad holds the block's four tokens.
+        constexpr int kItems = kTile * kColumns / 16 / kThreads;
+        U4 packed[kItems]{};
+        U4 value_scale{};
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            const int item = thread + i * kThreads;
+            const int r = t.rows[item % kTile];
+            if (r >= 0) {
+                const auto v_row = static_cast<std::size_t>(r % kPage + kPage * (kv + kKv * (r / kPage)));
+                packed[i] = *reinterpret_cast<const U4*>(p.v + v_row * kColumns + item / kTile * 16);
+            }
+        }
+        if (thread < kTile && t.rows[thread] >= 0) {
+            const int r = t.rows[thread];
+            const auto v_row = static_cast<std::size_t>(r % kPage + kPage * (kv + kKv * (r / kPage)));
+            value_scale = *reinterpret_cast<const U4*>(p.vs + v_row * kGroups);
+        }
+
+        F8 dots{};
+#pragma unroll
+        for (int g = 0; g < kGroups; ++g) {
+            H8 qa{};
+            if (axis < kGroup) qa = *reinterpret_cast<const H8*>(&queries[axis][g * 16 + half * 8]);
+            const unsigned bytes = quad_transpose(key[g]);
+            const float scale = live ? fp8_scale(static_cast<unsigned char>(key_scale[g])) : 0.0F;
+            const unsigned low = e2m1_high(bytes & 0x0f0f0f0fU), high = e2m1_high((bytes >> 4U) & 0x0f0f0f0fU);
+            U4 kb;
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                kb[i] = exact_pair(tq::high_byte_float(low >> (8 * i)) * scale,
+                                   tq::high_byte_float(high >> (8 * i)) * scale);
+            dots = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa, __builtin_bit_cast(H8, kb), dots);
+        }
+        if (half == 0) {
+#pragma unroll
+            for (int h = 0; h < kGroup; ++h) t.logits[h][rank] = live ? dots[h] * 0.0625F : -INFINITY;
+        }
+#pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            const int item = thread + i * kThreads;
+            const int first_rank = item % kTile & ~(kBlock - 1), chunk = item / kTile;
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                *reinterpret_cast<unsigned*>(&t.values[chunk * 16 + 4 * w + lane % 4][first_rank]) =
+                    quad_transpose(packed[i][w]);
+        }
+        if (thread < kTile) {
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                *reinterpret_cast<unsigned*>(&t.scales[4 * w + lane % 4][thread & ~(kBlock - 1)]) =
+                    quad_transpose(value_scale[w]);
+        }
+        __syncthreads();
+        // Two heads per wave, with the softmax origin shared across all feature stripes.
+#pragma unroll
+        for (int pair = 0; pair < 2; ++pair) {
+            const int h = 2 * wave + pair;
+            const float a = t.logits[h][lane], b = t.logits[h][lane + kWave];
+            float next = fmaxf(a, b);
+#pragma unroll
+            for (int d = 16; d > 0; d /= 2) next = fmaxf(next, __shfl_xor(next, d, kWave));
+            const float previous = maximum[h];
+            next = fmaxf(next, previous);
+            const float alpha = expf(previous - next);
+            const float pa = expf(a - next), pb = expf(b - next);
+            float sum = pa + pb;
+#pragma unroll
+            for (int d = 16; d > 0; d /= 2) sum += __shfl_xor(sum, d, kWave);
+            if (lane == 0) {
+                maximum[h] = next;
+                rescale[h] = alpha;
+                mass[h] = fmaf(mass[h], alpha, sum);
+            }
+            t.probabilities[h][lane] = bf16(pa);
+            t.probabilities[h][lane + kWave] = bf16(pb);
+        }
+        __syncthreads();
+        if (half == 0) {
+#pragma unroll
+            for (int h = 0; h < kGroup; ++h) {
+                const float alpha = rescale[h];
+#pragma unroll
+                for (int f = 0; f < 4; ++f) value[f][h] *= alpha;
+            }
+        }
+        // Each WMMA's 16 columns are the features of one scale group.
+#pragma unroll
+        for (int st = 0; st < kTile / 16; ++st) {
+            const int offset_k = st * 16 + half * 8;
+            H8 prob{};
+            if (axis < kGroup) prob = *reinterpret_cast<const H8*>(&t.probabilities[axis][offset_k]);
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                const int g = wave * 4 + f;
+                const auto codes = *reinterpret_cast<const uint2*>(&t.values[g * 8 + axis / 2][offset_k]);
+                const auto scales = *reinterpret_cast<const uint2*>(&t.scales[g][offset_k]);
+                const unsigned shift = 4U * (axis % 2);
+                const unsigned lo = e2m1_high((codes.x >> shift) & 0x0f0f0f0fU);
+                const unsigned hi = e2m1_high((codes.y >> shift) & 0x0f0f0f0fU);
+                float x[8];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    x[i] = tq::high_byte_float(lo >> (8 * i)) *
+                           fp8_scale(static_cast<unsigned char>(scales.x >> (8 * i)));
+                    x[i + 4] = tq::high_byte_float(hi >> (8 * i)) *
+                               fp8_scale(static_cast<unsigned char>(scales.y >> (8 * i)));
+                }
+                const U4 vals{exact_pair(x[0], x[1]), exact_pair(x[2], x[3]),
+                              exact_pair(x[4], x[5]), exact_pair(x[6], x[7])};
+                value[f] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                    prob, __builtin_bit_cast(H8, vals), value[f]);
+            }
+        }
+        __syncthreads();
+    }
+    if (half == 0) {
+#pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            const int feature = wave * 64 + 16 * f + axis;
+#pragma unroll
+            for (int h = 0; h < kGroup; ++h) {
+                if constexpr (Split) partials[(part * kGroup + h) * kDim + feature] = value[f][h];
+                else out[(group * kGroup + h) * kDim + feature] = hip_bfloat16(value[f][h] / mass[h]);
+            }
+        }
+    }
+    if constexpr (Split) {
+        if (thread < kGroup) stats[part * kGroup + thread] = {maximum[thread], mass[thread]};
+    }
+}
+
 template <bool Tq>
 __global__ void merge(const float* partials, const Stats* stats, int splits, hip_bfloat16* out) {
     const int group = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x) % kWave;
@@ -465,14 +716,22 @@ void launch(Columns c, Planes p, Plan cfg, int queries, const Tensor& q, const T
                        static_cast<const hip_bfloat16*>(q.data), static_cast<const hip_bfloat16*>(q_norm.data), query);
     HIP_CHECK(hipGetLastError());
     if (cfg.splits == 1) {
-        hipLaunchKernelGGL((attention<Tq, false>), dim3(queries, kKv), dim3(kThreads), 0, stream,
-                           c, p, query, cfg.split_slots, dst, nullptr, nullptr);
+        if constexpr (Tq)
+            hipLaunchKernelGGL((attention<true, false>), dim3(queries, kKv), dim3(kThreads), 0, stream,
+                               c, p, query, cfg.split_slots, dst, nullptr, nullptr);
+        else
+            hipLaunchKernelGGL((attention_nvfp4<false>), dim3(queries, kKv), dim3(kThreads), 0, stream,
+                               c, p, query, cfg.split_slots, dst, nullptr, nullptr);
         HIP_CHECK(hipGetLastError());
     } else {
         auto* partials = reinterpret_cast<float*>(static_cast<std::byte*>(scratch.data) + cfg.query_bytes);
         auto* stats = reinterpret_cast<Stats*>(partials + queries * kHeads * cfg.splits * kDim);
-        hipLaunchKernelGGL((attention<Tq, true>), dim3(queries, kKv, cfg.splits), dim3(kThreads), 0, stream,
-                           c, p, query, cfg.split_slots, dst, partials, stats);
+        if constexpr (Tq)
+            hipLaunchKernelGGL((attention<true, true>), dim3(queries, kKv, cfg.splits), dim3(kThreads), 0,
+                               stream, c, p, query, cfg.split_slots, dst, partials, stats);
+        else
+            hipLaunchKernelGGL((attention_nvfp4<true>), dim3(queries, kKv, cfg.splits), dim3(kThreads), 0,
+                               stream, c, p, query, cfg.split_slots, dst, partials, stats);
         HIP_CHECK(hipGetLastError());
         hipLaunchKernelGGL((merge<Tq>), dim3(queries * kKv, kGroup / kWaves), dim3(kThreads), 0, stream,
                            partials, stats, cfg.splits, dst);
