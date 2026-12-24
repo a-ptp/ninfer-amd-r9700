@@ -1,6 +1,7 @@
 #include "ops/r9700/linear/a16_projection.h"
 
 #include "core/device.h"
+#include "ninfer/ops/a8_projection.h"
 #include "ninfer/ops/bf16_projection.h"
 #include "ops/r9700/gdn/gdn_projected_decode.h"
 #include "ops/r9700/linear/fp8_small_t_linear.h"
@@ -559,6 +560,122 @@ void launch(const Projection& p, hipStream_t stream) {
     HIP_CHECK(hipGetLastError());
 }
 
+// ---- FP8 activations -------------------------------------------------------------------------
+struct EncodedInput {
+    std::uint8_t* codes; // [T][K] E4M3FN
+    float* scales;       // [T]
+};
+
+template <unsigned Columns>
+__global__ __launch_bounds__(256) void encode_input(const std::uint16_t* x, EncodedInput out, unsigned tokens) {
+    constexpr unsigned Vectors = Columns / (4U * kWave);
+    const unsigned token = blockIdx.x * 8U + threadIdx.x / kWave, lane = threadIdx.x % kWave;
+    if (token >= tokens) return;
+    const auto* src = reinterpret_cast<const PackedFp8*>(x + static_cast<std::size_t>(token) * Columns);
+    auto* dst       = reinterpret_cast<unsigned*>(out.codes + static_cast<std::size_t>(token) * Columns);
+    PackedFp8 raw[Vectors];
+    unsigned largest = 0;
+#pragma unroll
+    for (unsigned i = 0; i < Vectors; ++i) {
+        raw[i] = src[i * kWave + lane];
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+            largest = max(largest, max(raw[i][half] & 0x7fffU, raw[i][half] >> 16U & 0x7fffU));
+    }
+#pragma unroll
+    for (unsigned d = kWave / 2U; d > 0; d /= 2U) largest = max(largest, __shfl_xor(largest, d, kWave));
+    const float scale = widen_bf16(static_cast<unsigned short>(largest)) / 448.0F;
+    if (lane == 0) out.scales[token] = scale;
+#pragma unroll
+    for (unsigned i = 0; i < Vectors; ++i) {
+        unsigned bits = 0;
+        if (largest != 0) {
+            const auto code = [&](unsigned pair, int half) {
+                const float v = widen_bf16(static_cast<unsigned short>(half ? pair >> 16U : pair)) / scale;
+                return fminf(448.0F, fmaxf(-448.0F, v));
+            };
+            bits = __builtin_amdgcn_cvt_pk_fp8_f32(code(raw[i][0], 0), code(raw[i][0], 1), 0, false);
+            bits = __builtin_amdgcn_cvt_pk_fp8_f32(code(raw[i][1], 0), code(raw[i][1], 1), bits, true);
+        }
+        dst[i * kWave + lane] = bits;
+    }
+}
+
+// paneled with byte operands: the same tiles and read-ahead, twice the columns a slice.
+template <bool Split>
+__global__ __launch_bounds__(256) void paneled_a8(Projection p, EncodedInput x) {
+    constexpr unsigned TileT = 128, TileN = 64, TileK = 128, Chunks = TileK / 8U, Threads = 256;
+    constexpr unsigned Weights = TileN * Chunks / Threads, Inputs = TileT * Chunks / Threads;
+    __shared__ PackedFp8 input_tile[TileT][Chunks + 1U];
+    __shared__ PackedFp8 weight_tile[TileN][Chunks + 1U];
+    const unsigned thread     = threadIdx.x;
+    const unsigned wave       = thread / kWave;
+    const unsigned axis       = thread % 16U;
+    const unsigned half       = thread % kWave / 16U;
+    const unsigned row_base   = blockIdx.x * TileN;
+    const unsigned token_base = blockIdx.y * TileT;
+    const unsigned first_row  = wave % 2U * 32U + axis;
+    const unsigned first_in   = wave / 2U * 32U;
+    PackedFp8 stored[Weights], input[Inputs];
+    const auto fetch = [&](unsigned base) {
+#pragma unroll
+        for (unsigned q = 0; q < Weights; ++q) {
+            const unsigned i = thread + q * Threads, r = min(row_base + i / Chunks, p.rows - 1U);
+            stored[q] = *reinterpret_cast<const PackedFp8*>(
+                p.fp8.codes + static_cast<std::size_t>(r) * p.columns + base + i % Chunks * 8U);
+        }
+#pragma unroll
+        for (unsigned q = 0; q < Inputs; ++q) {
+            const unsigned i = thread + q * Threads, t = min(token_base + i / Chunks, p.tokens - 1U);
+            input[q] = *reinterpret_cast<const PackedFp8*>(
+                x.codes + static_cast<std::size_t>(t) * p.columns + base + i % Chunks * 8U);
+        }
+    };
+    F32Fragment accum[2][2]{};
+    fetch(0);
+    for (unsigned base = 0; base < p.columns; base += TileK) {
+#pragma unroll
+        for (unsigned q = 0; q < Weights; ++q) {
+            const unsigned i = thread + q * Threads;
+            weight_tile[i / Chunks][i % Chunks] = stored[q];
+        }
+#pragma unroll
+        for (unsigned q = 0; q < Inputs; ++q) {
+            const unsigned i = thread + q * Threads;
+            input_tile[i / Chunks][i % Chunks] = input[q];
+        }
+        __syncthreads();
+        fetch(base + TileK < p.columns ? base + TileK : base);
+#pragma unroll
+        for (unsigned step = 0; step < TileK / 16U; ++step) {
+            const unsigned k = step * 2U + half;
+            const PackedFp8 a[2]{input_tile[first_in + axis][k], input_tile[first_in + 16U + axis][k]};
+            const PackedFp8 w[2]{weight_tile[first_row][k], weight_tile[first_row + 16U][k]};
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+                    accum[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a[t], w[r], accum[t][r]);
+        }
+        __syncthreads();
+    }
+    const auto out = destination<Split>(p, row_base);
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const unsigned token = token_base + first_in + t * 16U + half * 8U + j;
+            if (token >= p.tokens) continue;
+            const float token_scale = x.scales[token];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const unsigned n = row_base + first_row + r * 16U;
+                if (n < p.rows) store<false>(out, n, token, accum[t][r][j] * (row_scale<true>(p, n) * token_scale));
+            }
+        }
+    }
+}
+
 struct Range {
     std::uintptr_t begin;
     std::uintptr_t end;
@@ -716,6 +833,39 @@ void r9700::linear::fp8_a16_projection(const Tensor& x, const Weight& w,
 void r9700::linear::fp8_a16_projection_tile64(const Tensor& x, const Weight& w,
                                               std::span<const Tensor> outputs, hipStream_t stream) {
     project_fp8<true>(x, w, outputs, stream);
+}
+
+std::size_t a8_projection_workspace_bytes(std::int32_t tokens, std::int32_t columns) {
+    if (tokens < 1 || tokens > 16384 || (columns != 2048 && columns != 4096))
+        throw std::invalid_argument("a8_projection: unsupported panel");
+    return static_cast<std::size_t>(tokens) * (static_cast<std::size_t>(columns) + sizeof(float));
+}
+
+void a8_projection(const Tensor& x, const Weight& w, std::span<const Tensor> outputs,
+                   DeviceSpan scratch, hipStream_t stream) {
+    const auto p     = bind_fp8(x, w, outputs);
+    const auto bytes = a8_projection_workspace_bytes(x.ne[1], w.k);
+    if (outputs[0].dtype != DType::BF16 || scratch.bytes < bytes)
+        throw std::invalid_argument("a8_projection: BF16 outputs and a full workspace are required");
+    const Range storage = aligned_range(scratch.data, bytes);
+    bool alias          = overlaps(storage, aligned_range(x.data, x.bytes())) ||
+                 overlaps(storage, aligned_range(w.payload, w.payload_bytes));
+    for (const auto& y : outputs) alias |= overlaps(storage, aligned_range(y.data, y.bytes()));
+    if (alias) throw std::invalid_argument("a8_projection: workspace overlaps an operand");
+    auto* codes = static_cast<std::uint8_t*>(scratch.data);
+    const EncodedInput encoded{codes, reinterpret_cast<float*>(codes + static_cast<std::size_t>(p.tokens) * p.columns)};
+    const dim3 groups((p.tokens + 7U) / 8U);
+    if (p.columns == 2048U)
+        hipLaunchKernelGGL((encode_input<2048>), groups, dim3(256), 0, stream, p.x, encoded, p.tokens);
+    else
+        hipLaunchKernelGGL((encode_input<4096>), groups, dim3(256), 0, stream, p.x, encoded, p.tokens);
+    HIP_CHECK(hipGetLastError());
+    const dim3 tiles((p.rows + 63U) / 64U, (p.tokens + 127U) / 128U);
+    if (p.count > 1U)
+        hipLaunchKernelGGL((paneled_a8<true>), tiles, dim3(256), 0, stream, p, encoded);
+    else
+        hipLaunchKernelGGL((paneled_a8<false>), tiles, dim3(256), 0, stream, p, encoded);
+    HIP_CHECK(hipGetLastError());
 }
 
 void r9700::gdn::fp8_projected_decode(const Tensor& x, const Weight& weight, const Tensor& q,
