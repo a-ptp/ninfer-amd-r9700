@@ -382,13 +382,16 @@ __device__ unsigned score_key(float score) { return __float_as_uint(score); }
 // candidate list per tile. Nonnegative scores have unsigned-lexicographic bit order.
 // Each pass scans disjoint score tiles; a second grid reduces digits and chooses
 // the next prefix. This replaces CUDA cluster cooperation with ordered HIP launches.
+// Threads is the workgroup size: every wave owns one histogram, and thread t < kRadix returns
+// the count of digit t.
+template <int Threads = kThreads>
 __device__ int count_digits(const float* scores, int n, unsigned prefix, int shift,
-                            int (&bins)[kWaves][kRadix]) {
+                            int (&bins)[Threads / kWave][kRadix]) {
     const unsigned mask = 0xffffff00U << shift;
     const int t = static_cast<int>(threadIdx.x), wave = t / kWave, lane = t % kWave;
-    for (int w = 0; w < kWaves; ++w) bins[w][t] = 0;
+    for (int i = t; i < Threads / kWave * kRadix; i += Threads) (&bins[0][0])[i] = 0;
     __syncthreads();
-    for (int i = t; i < n; i += kThreads) {
+    for (int i = t; i < n; i += Threads) {
         const unsigned key = score_key(scores[i]);
         const unsigned digit = (key >> shift) & 255U;
         const bool hit = (key & mask) == prefix;
@@ -406,7 +409,8 @@ __device__ int count_digits(const float* scores, int n, unsigned prefix, int shi
     }
     __syncthreads();
     int sum = 0;
-    for (int w = 0; w < kWaves; ++w) sum += bins[w][t];
+    if (t < kRadix)
+        for (int w = 0; w < Threads / kWave; ++w) sum += bins[w][t];
     return sum;
 }
 
@@ -510,10 +514,11 @@ __global__ void prepare_output(Columns c, Output out, int start, int budget, int
     list_suffix(out, token, n, budget);
 }
 
+template <int Threads = kThreads>
 __device__ void scatter_tile(int* ids, const float* scores, int first, int blocks,
                              unsigned cut, int before, int ties, unsigned* waves,
                              unsigned& totals) {
-    for (int i = 0; i < blocks; i += kThreads) {
+    for (int i = 0; i < blocks; i += Threads) {
         const int b = i + static_cast<int>(threadIdx.x);
         const unsigned x = b < blocks ? score_key(scores[b]) : 0U;
         const bool above = b < blocks && x > cut, equal = b < blocks && x == cut;
@@ -524,7 +529,7 @@ __device__ void scatter_tile(int* ids, const float* scores, int first, int block
 #pragma unroll
             for (int s = 0; s < kBlock; ++s) ids[offset + s] = kBlock * (first + b) + s;
         }
-        if (threadIdx.x == kThreads - 1) totals = through;
+        if (threadIdx.x == Threads - 1) totals = through;
         __syncthreads();
         const int consumed = min(ties, static_cast<int>(totals >> 16));
         before += static_cast<int>(totals & 65535U) + consumed;
@@ -578,6 +583,48 @@ __global__ void select_short(Columns c, Output out, const float* scores, int sta
     }
     int* dst = out.ids + static_cast<std::size_t>(token) * out.capacity;
     scatter_tile(dst, row, 0, blocks, threshold.key, 0, threshold.rank, waves, totals);
+}
+
+// select_short for score rows of any length at decode and verification widths: one workgroup of
+// kLocalThreads a query reads its score row in place for the four digit passes and the listing,
+// instead of eleven launches over score tiles. The selection is the same.
+constexpr int kLocalThreads = 1024;
+__global__ __launch_bounds__(kLocalThreads) void select_local(Columns c, Output out,
+                                                              const float* scores, int start,
+                                                              int bound, int budget) {
+    const int q = static_cast<int>(blockIdx.x), token = q + start;
+    const int n = visible(c, token), blocks = n / kBlock;
+    {
+        // list_suffix for this workgroup size
+        const int listed = blocks > budget ? kBlock * budget : 0;
+        const int skip = max(0, kBlock * (blocks - budget));
+        const int count = n - skip;
+        if (threadIdx.x == 0) out.count[token] = count;
+        int* dst = out.ids + static_cast<std::size_t>(token) * out.capacity;
+        for (int i = listed + static_cast<int>(threadIdx.x); i < out.capacity; i += kLocalThreads)
+            dst[i] = i < count ? i + skip : -1;
+    }
+    if (blocks <= budget) return;
+    __shared__ int bins[kLocalThreads / kWave][kRadix];
+    __shared__ Threshold threshold;
+    __shared__ unsigned waves[kLocalThreads / kWave], totals;
+    const float* row = scores + static_cast<std::size_t>(q) * bound;
+    const int t = static_cast<int>(threadIdx.x);
+    if (t == 0) threshold = {0, budget};
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        const auto old = threshold;
+        const int digit_count = count_digits<kLocalThreads>(row, blocks, old.key, shift, bins);
+        const int bin = kRadix - 1 - t;
+        if (t < kRadix) bins[0][t] = digit_count;
+        __syncthreads();
+        const int sum = t < kRadix ? bins[0][bin] : 0;
+        update_threshold(old, bin, sum, shift, waves, threshold);
+        __syncthreads();
+    }
+    int* dst = out.ids + static_cast<std::size_t>(token) * out.capacity;
+    scatter_tile<kLocalThreads>(dst, row, 0, blocks, threshold.key, 0, threshold.rank, waves,
+                                totals);
 }
 
 } // namespace
@@ -658,6 +705,12 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
         HIP_CHECK(hipGetLastError());
         if (p.tiles == 1) {
             hipLaunchKernelGGL(select_short, dim3(n), dim3(kThreads), 0, stream,
+                               c, out, scores, start, p.blocks, p.budget);
+            HIP_CHECK(hipGetLastError());
+            continue;
+        }
+        if (w <= kQsaMaximumVerifyWidth) {
+            hipLaunchKernelGGL(select_local, dim3(n), dim3(kLocalThreads), 0, stream,
                                c, out, scores, start, p.blocks, p.budget);
             HIP_CHECK(hipGetLastError());
             continue;
