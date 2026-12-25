@@ -16,9 +16,11 @@ Result so far (one R9700 at 210 W, MTP drafts, build of 2026-12-25):
 | Expert time a layer, 8K prefill chunk | 7.1 ms | 9.1 ms |
 | Decode, 1 / 8 / 12 / 16 streams, tok/s | 228 / 755 / 970 / 1,142 | 244 / 788 / 994 / 1,112 |
 | Cold 8K prompt | 0.89 s | 0.97 s |
-| Expert bytes in VRAM | 16.9 GiB | 16.9 GiB + 0.13 GiB (fixed slots, see Limits) |
+| Expert bytes in VRAM, all resident | 16.9 GiB | 13.7 GiB |
+| Free VRAM after the weights | 11.98 GiB | 15.16 GiB |
+| Automatic KV pool, 16 sessions | 706,688 tokens | 1,004,032 tokens |
 
-Same quality and the same decode speed from 20% fewer expert bits; prefill is 9% slower. The memory is not saved yet.
+Same quality and the same decode speed from 20% fewer expert bits, 3.2 GiB more VRAM for the KV pool; prefill is 9% slower.
 One-stream decode varies by a few percent between runs of the default sampler; read those two columns as equal.
 
 ## Make the files
@@ -48,14 +50,27 @@ There is no flag yet. The variable also enlarges the expert workspace. Without i
 
 ## Files
 
-- `PREFIX.records`: 10,240 records of 1,769,472 bytes, the stride of the NVFP4 records, so placement, the mapped tail and the
-  address table are unchanged. A record holds the gate_up streams, then the down streams, as stored in the checkpoint: tile
+- `PREFIX.records`: 10,240 records of 1,769,472 bytes, the stride of the NVFP4 records, so the file ranges, the mapped tail
+  and the address table are unchanged. A record holds the gate_up streams, then the down streams, as stored in the checkpoint: tile
   `(kt, rt)` of `W` 32-bit words at `(kt * rows / 16 + rt) * W`. Fifteen experts of the published checkpoint (fq5, or fq4p5
   with fq5) do not fit; their down streams go to the side file.
 - `PREFIX.side`: a 256-byte header, 40 layer blocks of 3,268,864 bytes and the overflow streams. A layer block holds, per expert,
   32 bytes (codes, units, where the down streams are), the FP32 row scales of both matrices, their output sign bits and the
   down input sign bits, plus the layer's gate_up input signs. The exact layout is at the top of the converter and of
   `src/ops/r9700/moe/moe_fitq.h`. It is loaded into VRAM as one buffer.
+
+## Memory
+
+The file keeps fixed slots; VRAM does not. The binder derives from the side file how many leading bytes of each record the
+kernels read (gate_up streams, plus the down streams unless they are in the side file) and passes them as
+`ExpertRecordRange::used_bytes`. The resident bank then holds each record's used bytes back to back (sizes are multiples of
+256 bytes), 13.5 GiB instead of 16.9 for the published checkpoint, and the placement planner counts those sizes: a record
+moved to the mapped host tail frees its used bytes and keeps a whole slot in host memory, so the tail's layout and the
+direct-I/O path are the ones of NVFP4 records. Without `used_bytes` (every other source) nothing changes.
+
+Checked: the same NLL (1.1473) with all experts resident and with an explicit 1.3M-token KV pool that leaves 3.68 GiB of
+experts in the mapped tail; the decode sweep is unchanged (230 / 816 / 982 / 1,091 tok/s); placement cases in
+`ninfer_qwen4_resident_plan_test`.
 
 ## Arithmetic
 
@@ -85,12 +100,10 @@ exact FP64 weights they cost 1.0 to 1.1% relative error of a route's contributio
 
 ## Limits
 
-- No VRAM is saved: records keep the NVFP4 stride. The streams alone are 14.0 GiB; variable-size slots would free up to
-  2.9 GiB for the KV pool, slots of 1.5 MiB with more overflow about 1.5 GiB. This is the reason to continue, not speed.
 - Decode is bound by reads at about 80% of memory speed and by the card's power, so 20% fewer bytes gave 2 to 5% of the
   expert time, not 20%.
 - Prefill decodes every tile once per 64 assignments on top of the same matrix products, and writes one more intermediate.
-- The mapped tail (experts left in host memory) was not exercised with these records.
+- A tail record still takes a whole slot of host memory.
 - No flag, no artifact payload, no Op test with an independent oracle yet. `--expert-prefill-activation` is ignored on FITQ
   layers: they always use the 8-bit path above.
 

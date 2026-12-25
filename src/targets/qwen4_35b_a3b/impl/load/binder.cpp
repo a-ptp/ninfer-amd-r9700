@@ -655,12 +655,32 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         const auto side = read_fitq_side(prefix + ".side");
         fitq_side_      = DeviceBuffer(side.size());
         fitq_side_.copy_from_host(side.data(), side.size());
+        // The streams fill only the start of a record: resident copies keep that part.
+        experts_.used_bytes.assign(experts_.record_count, static_cast<std::uint32_t>(experts_.record_bytes));
         const auto* base = static_cast<const std::uint8_t*>(fitq_side_.data());
         // A layer outside the mask keeps the artifact's own records (copied into the records file).
         std::uint64_t mask = 0;
         std::memcpy(&mask, side.data() + 56, sizeof mask);
         for (std::size_t layer = 0; layer < view_.layers.size(); ++layer) {
             if (((mask >> layer) & 1U) == 0U) { continue; }
+            constexpr std::array<std::uint32_t, 6> kWords{20, 24, 28, 32, 36, 40};
+            for (std::size_t expert = 0; expert < u64(kMoeExperts); ++expert) {
+                const auto* head = reinterpret_cast<const std::uint8_t*>(side.data()) +
+                                   kFitqSideHeader + layer * kFitqSideLayerBytes + expert * 32;
+                std::uint32_t down_offset = 0;
+                std::memcpy(&down_offset, head + 12, sizeof down_offset);
+                if (head[0] >= kWords.size() || head[1] >= kWords.size()) {
+                    throw artifact::ArtifactError("unsupported FITQ code in " + prefix + ".side");
+                }
+                // 128 x 64 gate_up tiles, 32 x 128 down tiles, W words each.
+                const std::uint32_t gate_up = 8192U * 4U * kWords.at(head[0]);
+                const std::uint32_t down    = 4096U * 4U * kWords.at(head[1]);
+                const std::uint32_t used    = head[2] != 0 ? gate_up : gate_up + down;
+                if (used > experts_.record_bytes || (head[2] == 0 && down_offset != gate_up)) {
+                    throw artifact::ArtifactError("inconsistent FITQ record in " + prefix + ".side");
+                }
+                experts_.used_bytes.at(layer * u64(kMoeExperts) + expert) = used;
+            }
             view_.layers.at(layer).experts.fitq_side =
                 base + kFitqSideHeader + layer * kFitqSideLayerBytes;
             view_.layers.at(layer).experts.fitq_base = base;
