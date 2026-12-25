@@ -613,9 +613,9 @@ __global__ __launch_bounds__(256) void encode_input(const std::uint16_t* x, Enco
 }
 
 // paneled with byte operands: the same tiles and read-ahead, twice the columns a slice.
-template <bool Split>
-__global__ __launch_bounds__(256) void paneled_a8(Projection p, EncodedInput x) {
-    constexpr unsigned TileT = 128, TileN = 64, TileK = 128, Chunks = TileK / 8U, Threads = 256;
+template <bool Split, unsigned TileN = 64>
+__global__ __launch_bounds__(TileN * 4U) void paneled_a8(Projection p, EncodedInput x) {
+    constexpr unsigned TileT = 128, TileK = 128, Chunks = TileK / 8U, Threads = TileN * 4U, RowGroups = TileN / 32U;
     constexpr unsigned Weights = TileN * Chunks / Threads, Inputs = TileT * Chunks / Threads;
     __shared__ PackedFp8 input_tile[TileT][Chunks + 1U];
     __shared__ PackedFp8 weight_tile[TileN][Chunks + 1U];
@@ -625,8 +625,8 @@ __global__ __launch_bounds__(256) void paneled_a8(Projection p, EncodedInput x) 
     const unsigned half       = thread % kWave / 16U;
     const unsigned row_base   = blockIdx.x * TileN;
     const unsigned token_base = blockIdx.y * TileT;
-    const unsigned first_row  = wave % 2U * 32U + axis;
-    const unsigned first_in   = wave / 2U * 32U;
+    const unsigned first_row  = wave % RowGroups * 32U + axis;
+    const unsigned first_in   = wave / RowGroups * 32U;
     PackedFp8 stored[Weights], input[Inputs];
     const auto fetch = [&](unsigned base) {
 #pragma unroll
@@ -670,7 +670,7 @@ __global__ __launch_bounds__(256) void paneled_a8(Projection p, EncodedInput x) 
         }
         __syncthreads();
     }
-    const auto out = destination<Split>(p, row_base);
+    const auto out = destination<Split>(p, row_base + first_row - axis);
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
 #pragma unroll
@@ -871,11 +871,16 @@ void a8_projection(const Tensor& x, const Weight& w, std::span<const Tensor> out
     else
         hipLaunchKernelGGL((encode_input<4096>), groups, dim3(256), 0, stream, p.x, encoded, p.tokens);
     HIP_CHECK(hipGetLastError());
-    const dim3 tiles((p.rows + 63U) / 64U, (p.tokens + 127U) / 128U);
-    if (p.count > 1U)
-        hipLaunchKernelGGL((paneled_a8<true>), tiles, dim3(256), 0, stream, p, encoded);
-    else
-        hipLaunchKernelGGL((paneled_a8<false>), tiles, dim3(256), 0, stream, p, encoded);
+    const bool tall = p.tokens >= kPanelTallTokens && p.rows >= kPanelTallRows;
+    const unsigned tile_rows = tall ? 256U : 64U;
+    const dim3 tiles((p.rows + tile_rows - 1U) / tile_rows, (p.tokens + 127U) / 128U), threads(tile_rows * 4U);
+    if (p.count > 1U) {
+        if (tall) hipLaunchKernelGGL((paneled_a8<true, 256>), tiles, threads, 0, stream, p, encoded);
+        else hipLaunchKernelGGL((paneled_a8<true, 64>), tiles, threads, 0, stream, p, encoded);
+    } else {
+        if (tall) hipLaunchKernelGGL((paneled_a8<false, 256>), tiles, threads, 0, stream, p, encoded);
+        else hipLaunchKernelGGL((paneled_a8<false, 64>), tiles, threads, 0, stream, p, encoded);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
