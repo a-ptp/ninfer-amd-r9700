@@ -875,8 +875,10 @@ BatchedGeneratedRound EngineProgram::decode_batch(std::span<const std::uint32_t>
             auto config =
                 self.make_config(lane, static_cast<int>(row), round.cycle_exclusions[row], false);
             if (config.p_less && config.temperature > 0)
-                config.draft_temperature =
-                    self.options.draft_temperature.value_or(entry.draft_temperature);
+                // MTP keeps greedy drafts for p-less requests unless a temperature is pinned:
+                // measured, a sampled MTP draft accepts no more under the p-less law.
+                config.draft_temperature = self.options.draft_temperature.value_or(
+                    self.options.mtp ? 0.0F : entry.draft_temperature);
             self.spec_rows[row] = {static_cast<int>(lane),
                                    entry.next_input,
                                    budgets[row].generated_tokens_remaining,

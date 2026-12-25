@@ -69,7 +69,7 @@ Forward::Speculation::Layout::Layout(int lanes, int width, int chunk, bool mtp) 
     lengths    = tensor(DType::I32, {lanes}, "DFlash acceptance lengths");
     anchors    = tensor(DType::I32, {lanes}, "DFlash acceptance anchors");
     if (k) draft_ids = tensor(DType::I32, {k * lanes}, "draft IDs");
-    if (k && !mtp) {
+    if (k) { // MTP records a proposal only when it draws from the 4-bit head
         selector_ids = tensor(DType::I32, {Candidates, k * lanes}, "DFlash proposal support");
         selector_q   = tensor(DType::FP32, {Candidates, k * lanes}, "DFlash proposal probability");
     }
@@ -203,8 +203,8 @@ void Forward::enqueue_proposal(int w, int b) {
     auto verify          = s.layout.verify_ids.bind(s.storage()).slice(0, 0, w * b).view({w, b});
     if (k) {
         auto drafts = s.layout.draft_ids.bind(s.storage()).slice(0, 0, k * b).view({k, b});
-        Tensor ids, q; // DFlash proposal support; MTP drafts are one-hot
-        if (!s.mtp) {
+        Tensor ids, q; // proposal support; one-hot (absent) for MTP drafts from the full head
+        if (s.records_proposal()) {
             ids = s.layout.selector_ids.bind(s.storage())
                       .slice(1, 0, k * b)
                       .view({S::Candidates, k, b});
@@ -213,7 +213,7 @@ void Forward::enqueue_proposal(int w, int b) {
                     .view({S::Candidates, k, b});
         }
         if (s.mtp) {
-            enqueue_mtp_drafts(anchors, drafts);
+            enqueue_mtp_drafts(anchors, frontiers, drafts, ids, q);
         } else {
             s.drafter->propose(anchors, frontiers, valid, lanes, s.configs(), drafts, ids, q);
         }
@@ -239,7 +239,8 @@ void Forward::enqueue_proposal(int w, int b) {
     enqueue_layers(c, 0, kPleLayer, {}, nullptr, {}, state_.context_, 0, nullptr);
 }
 
-void Forward::enqueue_mtp_drafts(const Tensor& anchors, Tensor& drafts) {
+void Forward::enqueue_mtp_drafts(const Tensor& anchors, const Tensor& frontiers, Tensor& drafts,
+                                 Tensor& selector_ids, Tensor& selector_q) {
     auto& s          = *spec_;
     const auto& m    = *model_.mtp;
     const int k = drafts.ne[0], b = drafts.ne[1];
@@ -325,18 +326,21 @@ void Forward::enqueue_mtp_drafts(const Tensor& anchors, Tensor& drafts) {
         // The MTP's own final read stands in for the trunk's before the shared head.
         Tensor no_write;
         ops::hyper_connection_read(residual, m.final_connection, x, no_write, work_, stream_);
-        if (s.mtp_head.data() && b <= 16) {
-            // Greedy drafts only need the leading row, which the 4-bit head re-scores exactly.
+        if (s.mtp_head.data()) {
+            // The 4-bit head re-scores the leading rows exactly; the draft is drawn from them at
+            // the request's temperature and the proposal is recorded for acceptance.
             constexpr float margin = 6.0F;
-            ops::draft_head_q4(x, model_.head,
-                               {s.mtp_head.data(), ops::draft_head_q4_storage_bytes(model_.head)},
-                               kTokenDomain, margin, logits,
-                               {s.mtp_head_scratch.data(), ops::draft_head_q4_scratch_bytes()},
-                               stream_);
+            ops::draft_head_q4_sample(
+                x, model_.head, {s.mtp_head.data(), ops::draft_head_q4_storage_bytes(model_.head)},
+                kTokenDomain, margin, logits, step_ids, s.configs(), frontiers, step,
+                static_cast<std::int32_t*>(selector_ids.data) + step * Speculation::Candidates,
+                static_cast<float*>(selector_q.data) + step * Speculation::Candidates,
+                k * Speculation::Candidates,
+                {s.mtp_head_scratch.data(), ops::draft_head_q4_scratch_bytes()}, stream_);
         } else {
             ops::linear(x, model_.head, logits, stream_);
+            ops::argmax(logits, step_ids, kTokenDomain, stream_);
         }
-        ops::argmax(logits, step_ids, kTokenDomain, stream_);
         check_hip(hipMemcpy2DAsync(static_cast<std::int32_t*>(drafts.data) + step,
                                    k * sizeof(std::int32_t), step_ids.data, sizeof(std::int32_t),
                                    sizeof(std::int32_t), b, hipMemcpyDeviceToDevice, stream_),
@@ -383,8 +387,8 @@ void Forward::enqueue_selection(int w, int b) {
         auto target = s.layout.target.bind(s.storage()).slice(0, 0, t);
         ops::argmax(logits, target, kTokenDomain, s.configs(), w, stream_);
         auto anchors = s.layout.anchors.bind(s.storage()).slice(0, 0, b);
-        Tensor ids, q; // DFlash proposal support; MTP drafts are one-hot
-        if (!s.mtp) {
+        Tensor ids, q; // proposal support; one-hot (absent) for MTP drafts from the full head
+        if (s.records_proposal()) {
             ids = s.layout.selector_ids.bind(s.storage())
                       .slice(1, 0, k * b)
                       .view({S::Candidates, k, b});
@@ -397,8 +401,8 @@ void Forward::enqueue_selection(int w, int b) {
             target.view({w, b}), packed,
             s.layout.draft_ids.bind(s.storage()).slice(0, 0, k * b).view({k, b}),
             s.in(offsetof(S::Ingress, extents), {b}), lengths, anchors, tokens, counts, accepted,
-            kTokenDomain, s.configs(), s.work, stream_, s.mtp ? nullptr : &ids,
-            s.mtp ? nullptr : &q, s.calibrate ? &calibration : nullptr);
+            kTokenDomain, s.configs(), s.work, stream_, s.records_proposal() ? &ids : nullptr,
+            s.records_proposal() ? &q : nullptr, s.calibrate ? &calibration : nullptr);
         if (s.host_q) {
             check_hip(
                 hipMemcpyAsync(s.host_q->data(), q.data, q.bytes(), hipMemcpyDeviceToHost, stream_),

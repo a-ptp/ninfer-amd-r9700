@@ -71,6 +71,8 @@ struct Forward::Speculation {
     DeviceBuffer backing;
     std::optional<Dflash> drafter;
     DeviceBuffer mtp_head, mtp_head_scratch; // optional 4-bit copy of the head for MTP drafts
+    // DFlash always records its proposal; MTP only when it draws from the 4-bit head.
+    [[nodiscard]] bool records_proposal() const { return !mtp || mtp_head.data() != nullptr; }
     WorkspaceArena work;
     // Exact-width views alias one allocation: only the pending physical arm owns it.
     std::array<std::optional<GdnReplayRecords>, kDflashWidth> records;

@@ -135,7 +135,8 @@ private:
     void mtp_history(const Chunk& c, const Tensor& ids, const Weight& table, const Tensor& lead,
                      const Tensor* lead_slots, QsaAppendBatch& append);
     // K serial greedy draft steps from the lanes' committed residuals; drafts is I32 [K,B].
-    void enqueue_mtp_drafts(const Tensor& anchors, Tensor& drafts);
+    void enqueue_mtp_drafts(const Tensor& anchors, const Tensor& frontiers, Tensor& drafts,
+                            Tensor& selector_ids, Tensor& selector_q);
     void retain_mtp_hidden(const Tensor& residual_column, int lane);
     void append_prefill_taps(int first, int count);
 

@@ -135,7 +135,7 @@ void resolve_startup_options(EngineOptions& options, const StartupFlags& flags,
             if (!flags.draft_tokens_explicit) { spec.draft_tokens = 3; }
             if (spec.draft_tokens == 0 || spec.draft_tokens > kMaximumMtpDraftTokens ||
                 spec.adaptive_draft || flags.proposal_head_explicit ||
-                spec.dflash_p_less_draft_temperature || !options.qwen4.speculation_log.empty()) {
+                !options.qwen4.speculation_log.empty()) {
                 throw std::invalid_argument(
                     "Qwen4 --spec mtp takes fixed --draft-tokens in [1,5] and no DFlash options");
             }

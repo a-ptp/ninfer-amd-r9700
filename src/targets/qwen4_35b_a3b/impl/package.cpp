@@ -106,7 +106,7 @@ void Package::validate_options(const EngineOptions& o) {
     if ((!dflash && !mtp &&
          (spec.backend != SpeculativeBackend::None || spec.draft_tokens ||
           spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
-        (mtp && (spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
+        (mtp && !o.qwen4.speculation_log.empty()) ||
         spec.draft_tokens > qwen4::kDflashMaxK || spec.proposal_head != ProposalHead::Full ||
         spec.dflash_verify_width != 0 || (spec.adaptive_draft && spec.draft_tokens == 0)) {
         throw std::invalid_argument(

@@ -171,7 +171,14 @@ with a zero hidden state. Each lane keeps the last committed residual column for
 
 A round runs K draft steps in the proposal graph. Each step appends one provisional column past
 the lane's frontier; verification then rewrites those slots from the trunk's real hidden states,
-so nothing of a rejected draft survives. Drafts are the argmax; acceptance treats them as one-hot
-proposals, which leaves the target distribution unchanged at any temperature. The round order is
-the DFlash one: propose, verify, accept, commit.
+so nothing of a rejected draft survives. The round order is the DFlash one: propose, verify,
+accept, commit.
+
+From the full head a draft is the argmax, and acceptance treats it as a one-hot proposal. With
+`--draft-head q4` the head re-scores its leading rows exactly and hands back the 16 largest: a
+request that samples with top-k/top-p draws each draft from their softmax at its temperature and
+records that distribution, and acceptance uses it as the proposal (`min(1, p/q)`, residual on
+rejection). Either way the target distribution is unchanged. P-less requests keep the argmax
+unless `--dflash-p-less-draft-temperature` pins a temperature: measured, a sampled draft accepts
+no more under the p-less law.
 

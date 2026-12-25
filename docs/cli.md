@@ -160,8 +160,11 @@ unsupported. Direct `EngineOptions` still select the backend explicitly.
 
 `--spec mtp` drafts with the checkpoint's own MTP layer and needs an artifact with the
 [`mtp/` companion](maintainer/qwen4-35b-a3b-artifact.md#11-optional-mtp-companion). `--draft-tokens N`
-is a fixed K in `1..5` (default 3); requests times K+1 may not exceed 96. Drafts are greedy and
-each is verified by the model, so the output distribution is unchanged. The layer keeps its own
+is a fixed K in `1..5` (default 3); requests times K+1 may not exceed 96. Every draft is verified
+by the model, so the output distribution is unchanged. Drafts are the argmax; with `--draft-head
+q4`, requests that sample with top-k/top-p draw them from the head's 16 leading rows at their
+temperature instead, which accepts more (p-less requests only when
+`--dflash-p-less-draft-temperature` pins a temperature). The layer keeps its own
 keys and values for the whole context, which makes the KV cache about a tenth larger per token.
 `--mtp-hidden-norm stream|flat` (default `stream`) selects whether the layer's hidden-state norm
 runs per stream or over the joined residual; it is a diagnostic and both measured the same.
