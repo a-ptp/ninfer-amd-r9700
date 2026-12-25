@@ -577,6 +577,12 @@ Reader::DirectFile Reader::retain_direct_file() const {
     return DirectFile(fd);
 }
 
+Reader::DirectFile Reader::open_direct_file(const std::filesystem::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    if (fd < 0) { throw std::system_error(errno, std::generic_category(), "open " + path.string()); }
+    return DirectFile(fd);
+}
+
 Reader::DirectFile::~DirectFile() {
     if (fd_ >= 0) { ::close(fd_); }
 }
