@@ -42,6 +42,13 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     p.idle_timeout         = std::chrono::seconds(
         o.qwen4.idle_lane_timeout_seconds.value_or(o.kv_ram_capacity_bytes ? 30 : 0));
     p.idle_headroom_tokens = o.qwen4.idle_kv_headroom_tokens.value_or(200000);
+    if (o.speculative.backend == SpeculativeBackend::Mtp) {
+        p.mtp          = true;
+        p.draft_tokens = static_cast<int>(o.speculative.draft_tokens);
+        p.mtp_hidden_norm = o.qwen4.mtp_hidden_norm == MtpHiddenNorm::Flat
+                                ? ops::MtpHiddenNorm::Flat
+                                : ops::MtpHiddenNorm::Stream;
+    }
     if (o.speculative.backend == SpeculativeBackend::DFlash) {
         p.draft_tokens      = static_cast<int>(o.speculative.draft_tokens);
         p.adaptive_draft    = o.speculative.adaptive_draft;
@@ -61,8 +68,11 @@ qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const 
     for (const auto& object : reader.objects()) {
         const auto name = artifact::object_name(object);
         if (std::holds_alternative<artifact::TensorDescriptor>(object)) {
-            if (!name.starts_with("dflash/") || o.speculative.backend == SpeculativeBackend::DFlash)
-                tensors.push_back({name, std::nullopt});
+            const bool used =
+                name.starts_with("dflash/")
+                    ? o.speculative.backend == SpeculativeBackend::DFlash
+                    : !name.starts_with("mtp/") || o.speculative.backend == SpeculativeBackend::Mtp;
+            if (used) tensors.push_back({name, std::nullopt});
         } else if (name.starts_with("frontend/")) {
             const auto bytes = reader.payload(object).data;
             using namespace qwen3::frontend_internal;
@@ -87,8 +97,16 @@ void Package::validate_identity(const artifact::ArtifactIdentity& id) {
 void Package::validate_options(const EngineOptions& o) {
     const auto& spec  = o.speculative;
     const bool dflash = spec.backend == SpeculativeBackend::DFlash;
-    if ((!dflash && (spec.backend != SpeculativeBackend::None || spec.draft_tokens ||
-                     spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
+    const bool mtp    = spec.backend == SpeculativeBackend::Mtp;
+    if (mtp && (spec.draft_tokens < 1 || spec.draft_tokens > 5 || spec.adaptive_draft)) {
+        throw std::invalid_argument("Qwen4 --spec mtp takes fixed K in [1,5]");
+    }
+    if (!mtp && o.qwen4.mtp_hidden_norm)
+        throw std::invalid_argument("Qwen4 --mtp-hidden-norm requires --spec mtp");
+    if ((!dflash && !mtp &&
+         (spec.backend != SpeculativeBackend::None || spec.draft_tokens ||
+          spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
+        (mtp && (spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
         spec.draft_tokens > qwen4::kDflashMaxK || spec.proposal_head != ProposalHead::Full ||
         spec.dflash_verify_width != 0 || (spec.adaptive_draft && spec.draft_tokens == 0)) {
         throw std::invalid_argument(
@@ -107,7 +125,12 @@ void Package::validate_options(const EngineOptions& o) {
     if (o.max_context == 0 || o.max_context > qwen4::kMaxContext)
         throw std::invalid_argument("Qwen4 max_context must be in [1,1048576]");
     if (o.max_concurrency == 0 || o.max_concurrency > qwen4::kMaxLanes)
-        throw std::invalid_argument("Qwen4 max_concurrency must be in [1,12]");
+        throw std::invalid_argument("Qwen4 max_concurrency must be in [1,16]");
+    if (dflash && o.max_concurrency > qwen4::kMaxDflashLanes)
+        throw std::invalid_argument("Qwen4 DFlash takes max_concurrency in [1,12]");
+    if (mtp && o.max_concurrency * (spec.draft_tokens + 1) > qwen4::kVerifyMaxColumns)
+        throw std::invalid_argument(
+            "Qwen4 --spec mtp: concurrency x (draft tokens + 1) must not exceed 96");
     if (o.prefill_chunk == 0 || o.prefill_chunk > qwen4::kMaxPrefillChunk)
         throw std::invalid_argument("Qwen4 --prefill-chunk must be in [1,16384]");
     if (o.enable_vision || !o.use_device_graph || o.mixed_forward.value_or(0) != 0 ||
@@ -160,8 +183,8 @@ void Package::validate_options(const EngineOptions& o) {
 }
 
 Instance::Loaded::Loaded(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress, bool enable_dflash)
-    : model(reader, device, progress, enable_dflash),
+                         artifact::LoadProgress* progress, bool enable_dflash, bool enable_mtp)
+    : model(reader, device, progress, enable_dflash, enable_mtp),
       frontend(qwen3::make_frontend(model.frontend_resources(), false)) {}
 
 Instance::Instance(std::unique_ptr<Loaded> model, DeviceContext& device, const EngineOptions& o,

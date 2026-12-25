@@ -34,7 +34,7 @@ bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int&
     if (flag != "--ngram-table" && flag != "--ngram-ram-capacity" &&
         flag != "--qsa-select-budget" && flag != "--expert-prefill-activation" &&
         flag != "--dense-prefill-activation" && flag != "--prefill-block-score" &&
-        flag != "--draft-head" &&
+        flag != "--draft-head" && flag != "--mtp-hidden-norm" &&
         flag != "--speculation-log" && flag != "--expert-route-profile" &&
         flag != "--kv-idle-timeout" && flag != "--kv-idle-headroom") {
         return false;
@@ -62,6 +62,10 @@ bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int&
         if (value != "full" && value != "q4")
             throw std::invalid_argument("--draft-head must be full or q4");
         options.draft_head = value == "q4" ? DraftHead::Q4 : DraftHead::Full;
+    } else if (flag == "--mtp-hidden-norm") {
+        if (value != "stream" && value != "flat")
+            throw std::invalid_argument("--mtp-hidden-norm must be stream or flat");
+        options.mtp_hidden_norm = value == "flat" ? MtpHiddenNorm::Flat : MtpHiddenNorm::Stream;
     } else if (flag == "--prefill-block-score") {
         if (value != "fp32" && value != "bf16")
             throw std::invalid_argument("--prefill-block-score must be fp32 or bf16");
@@ -123,6 +127,19 @@ void resolve_startup_options(EngineOptions& options, const StartupFlags& flags,
             spec.backend =
                 companion_present ? SpeculativeBackend::DFlash : SpeculativeBackend::None;
         }
+        if (options.qwen4.mtp_hidden_norm && spec.backend != SpeculativeBackend::Mtp) {
+            throw std::invalid_argument("--mtp-hidden-norm requires Qwen4 --spec mtp");
+        }
+        if (spec.backend == SpeculativeBackend::Mtp) {
+            // Greedy one-hot drafts from the checkpoint's MTP layer; fixed K only.
+            if (!flags.draft_tokens_explicit) { spec.draft_tokens = 3; }
+            if (spec.draft_tokens == 0 || spec.draft_tokens > kMaximumMtpDraftTokens ||
+                spec.adaptive_draft || flags.proposal_head_explicit ||
+                spec.dflash_p_less_draft_temperature || !options.qwen4.speculation_log.empty()) {
+                throw std::invalid_argument(
+                    "Qwen4 --spec mtp takes fixed --draft-tokens in [1,5] and no DFlash options");
+            }
+        } else
         if (spec.backend == SpeculativeBackend::DFlash) {
             if (!companion_present) {
                 throw std::invalid_argument(
@@ -141,7 +158,7 @@ void resolve_startup_options(EngineOptions& options, const StartupFlags& flags,
                    flags.adaptive_draft_explicit || flags.proposal_head_explicit ||
                    spec.dflash_p_less_draft_temperature || !options.qwen4.speculation_log.empty()) {
             throw std::invalid_argument(
-                "Qwen4 draft options require DFlash2; MTP is not supported");
+                "Qwen4 draft options require --spec dflash or --spec mtp");
         }
         options.mixed_forward = options.mixed_forward.value_or(0);
     } else {

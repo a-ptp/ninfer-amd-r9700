@@ -169,6 +169,9 @@ struct EngineProgram::Impl {
                 std::to_string(static_cast<int>(opts.prefill_activation)) +
                 (opts.dense_prefill_a8 ? "/dense-a8" : "") +
                 (opts.block_score_bf16 ? "/score-bf16" : "") +
+                (opts.mtp ? (opts.mtp_hidden_norm == ops::MtpHiddenNorm::Flat ? "/mtp-flat"
+                                                                             : "/mtp-stream")
+                          : "") +
                 "/image/taps-next-read-v1/" + std::to_string(ContinuationHeader::kVersion) + "/" +
                 std::to_string(opts.draft_tokens.value_or(-1)) + "/" +
                 program.ngram_content_identity() + "/" + identity.frontend;
@@ -785,7 +788,9 @@ PrefillStepResult EngineProgram::start_prefill_lane(std::uint32_t lane,
     if (self.options.draft_tokens) {
         const auto k      = static_cast<std::uint32_t>(*self.options.draft_tokens);
         entry.speculative = {
-            .backend = SpeculativeBackend::DFlash, .enabled = true, .draft_window = k};
+            .backend = self.options.mtp ? SpeculativeBackend::Mtp : SpeculativeBackend::DFlash,
+            .enabled = true,
+            .draft_window = k};
         entry.speculative.accepted_per_position.resize(k);
         entry.speculative.rounds_per_draft.resize(k + 1);
         entry.serial = request_id;
@@ -1669,7 +1674,7 @@ MemorySummary EngineProgram::memory_summary() const {
         out.kv_disk_entry_count = disk->entry_count;
     }
     out.kv_payload_bytes = plan_qsa_cache(layout, self.options.codec, mem.context_tokens, mem.pages,
-                                          self.options.lanes)
+                                          self.options.lanes, self.options.qsa_layers())
                                .storage.payload_bytes();
     return out;
 }
@@ -1684,7 +1689,8 @@ KvCapacityResolution EngineProgram::capacity_resolution(KvCapacityMode mode) con
     const auto fixed = mem.state_bytes + mem.forward_bytes + self.layout.bytes + graph_bytes +
                        mem.startup.device_reservation_bytes();
     const auto min_pool =
-        qsa_pool_bytes(mem.context_tokens, self.options.codec, self.options.lanes, min_pages);
+        qsa_pool_bytes(mem.context_tokens, self.options.codec, self.options.lanes, min_pages,
+                       self.options.qsa_layers());
     // Same decomposition for either placement order: charge only the resident portion
     // of the routed weights to the pre-runtime free budget, then charge every runtime cost.
     const auto after_weights = self.free_after_dense - mem.resident_expert_bytes;

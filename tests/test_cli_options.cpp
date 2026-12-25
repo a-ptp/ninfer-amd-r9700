@@ -98,7 +98,7 @@ int qwen4_startup_matrix() {
     errors += check(
         rejects(true, {"--spec", "dflash", "--draft-tokens", "0", "--adaptive-draft"},
                 "adaptive ceiling") &&
-            rejects(true, {"--spec", "none", "--draft-tokens", "0"}, "require DFlash2") &&
+            rejects(true, {"--spec", "none", "--draft-tokens", "0"}, "require --spec dflash") &&
             rejects(false, {"--kv-cache", "fp8-int4"}, "nvfp4 or tq-k4-v3") &&
             rejects(false, {"--max-context", "64", "--max-concurrency", "2", "--kv-capacity", "64"},
                     "one page per lane") &&
@@ -121,8 +121,18 @@ int qwen4_startup_matrix() {
         rejects(false, {"--spec", "dflash"}, "requires an artifact with a DFlash2 companion") &&
             rejects(true, {"--lm-head-draft"}, "full DFlash head") &&
             rejects(true, {"--dflash-verify-width", "8"}, "does not expose verify width") &&
-            rejects(true, {"--spec", "mtp"}, "MTP is not supported"),
+            rejects(true, {"--spec", "mtp", "--draft-tokens", "6"}, "fixed --draft-tokens") &&
+            rejects(true, {"--spec", "mtp", "--adaptive-draft"}, "fixed --draft-tokens") &&
+            rejects(true, {"--mtp-hidden-norm", "flat"}, "requires Qwen4 --spec mtp") &&
+            rejects(true, {"--spec", "mtp", "--mtp-hidden-norm", "joined"}, "stream or flat"),
         "Qwen4 accepted missing companion or an unsupported head/width");
+    const auto mtp      = cli(true, {"--spec", "mtp"});
+    const auto mtp_flat = cli(false, {"--spec", "mtp", "--draft-tokens", "5", "--mtp-hidden-norm", "flat"});
+    errors += check(mtp.speculative.backend == SpeculativeBackend::Mtp &&
+                        mtp.speculative.draft_tokens == 3 && !mtp.speculative.adaptive_draft &&
+                        mtp_flat.speculative.draft_tokens == 5 &&
+                        mtp_flat.qwen4.mtp_hidden_norm == MtpHiddenNorm::Flat,
+                    "Qwen4 MTP did not resolve to fixed K with the selected hidden norm");
     return errors;
 }
 

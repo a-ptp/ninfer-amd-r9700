@@ -172,6 +172,9 @@ enum class KvCacheFormat : std::uint8_t {
 enum class ExpertPrefillActivation : std::uint8_t { A16, A8 };
 enum class BlockScorePrecision : std::uint8_t { FP32, BF16 };
 enum class DraftHead : std::uint8_t { Full, Q4 };
+// How the MTP stem normalizes the four-stream hidden state: each stream on its own, or all
+// 4 H values at once. The checkpoint's [4 H] gain fits both.
+enum class MtpHiddenNorm : std::uint8_t { Stream, Flat };
 
 struct Qwen4Options {
     std::filesystem::path ngram_table;
@@ -187,6 +190,7 @@ struct Qwen4Options {
     // Q4 proposes from a 4-bit copy of the output head and re-scores the leading candidates
     // exactly (DFlash rounds of at most 16 draft columns). Verification always uses the head.
     std::optional<DraftHead> draft_head; // default Full
+    std::optional<MtpHiddenNorm> mtp_hidden_norm; // default Stream; requires --spec mtp
     std::optional<std::uint32_t> idle_lane_timeout_seconds; // default 30 with KV RAM, 0 disables
     std::optional<std::uint32_t>
         idle_kv_headroom_tokens; // default 200000, rounded to whole extents

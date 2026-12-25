@@ -76,7 +76,7 @@ void gated_delta_net_trace_prefix_state(const Tensor& q, const Tensor& k, const 
  * [128,128,Hv,Slots]. `initial_state_slots` and `snapshot_base_slots` are contiguous I32 [B].
  * `valid_columns` is either contiguous I32 [B], with every value in [1,W], or an empty Tensor
  * meaning every row has W valid columns. Hqk=16; for Hv=48, B=1..16 and W=1..16;
- * for Hv=32, B=1..12 and W=1..8.
+ * for Hv=32, B=1..16 and W=1..8.
  *
  * Row b starts from initial_state_slots[b] and writes the state after valid column j to
  * snapshot_base_slots[b]+j. Invalid-tail output columns are exact BF16 zero and do not mutate

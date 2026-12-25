@@ -2,6 +2,7 @@
 
 #include "runtime/contract/types.h"
 #include "runtime/generation/adaptive_draft.h"
+#include "ninfer/ops/qwen4_mtp.h"
 #include "ninfer/ops/sampling.h"
 #include "targets/qwen4/impl/model_view.h"
 #include "targets/qwen4/impl/runtime/ple_feeder_upload.h"
@@ -83,7 +84,8 @@ public:
             PleRowFeeder& feeder, int max_chunk, ops::MoeActivationProfile profile,
             ops::QsaSelectBudget select_budget, ForwardLayout layout,
             std::optional<int> draft_tokens = {}, bool capture_proposal_q = false,
-            bool calibrate = true, bool adaptive_draft = false);
+            bool calibrate = true, bool adaptive_draft = false,
+            ops::MtpHiddenNorm mtp_norm = ops::MtpHiddenNorm::Stream);
     ~Forward() noexcept;
     Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
@@ -124,6 +126,17 @@ private:
                            std::span<int> safe);
     struct Chunk;
     void capture_tap(int layer, const Chunk& c);
+    // With the MTP companion (model_.mtp). The stem pairs each token with the residual one
+    // position earlier: `lead` supplies it for a row's first column (indexed through
+    // lead_slots when given), the panel's own residual for the others.
+    void mtp_stem(const Tensor& ids, const Weight& table, const Tensor& residual,
+                  const Tensor& lead, const Tensor* lead_slots, int width, int first, Tensor& out);
+    // Appends the MTP layer's K/V and index keys of every column of a finished trunk panel.
+    void mtp_history(const Chunk& c, const Tensor& ids, const Weight& table, const Tensor& lead,
+                     const Tensor* lead_slots, QsaAppendBatch& append);
+    // K serial greedy draft steps from the lanes' committed residuals; drafts is I32 [K,B].
+    void enqueue_mtp_drafts(const Tensor& anchors, Tensor& drafts);
+    void retain_mtp_hidden(const Tensor& residual_column, int lane);
     void append_prefill_taps(int first, int count);
 
     struct Chunk {
@@ -189,6 +202,8 @@ private:
     PinnedHostBuffer decode_ingress_, decode_ple_rows_;
     PleRowUploads uploads_;
     DeviceBuffer hc_chain_;
+    std::unique_ptr<DeviceBuffer> mtp_expert_table_;
+    ops::MtpHiddenNorm mtp_norm_;
     std::unique_ptr<ExpertRouteProfile> route_profile_;
     std::vector<std::unique_ptr<QsaAppendGraph>> decode_graphs_;
     std::unique_ptr<Speculation> spec_;
