@@ -14,6 +14,13 @@ after every experiment, kept or not. All measurements: one Radeon AI PRO R9700 a
   can land in scratch.
 - A rounding change at decode widths moves the greedy text of the parity panels to other positions. It needs a gain that justifies
   requalification.
+- At this power cap the card is bound by power, not by idle time: one stream of matrix instructions runs 26% faster on all-zero
+  operands than on varied ones, and 9% faster with half of one operand's rows zero. A change that removes work (a conversion done
+  once instead of four times, an input read by fewer blocks) gains. A change that only fills waiting time (reading ahead, more
+  resident blocks, using the idle half of a matrix instruction) gains little or nothing.
+- In a kernel that waits for memory, a compute unit keeps about 64 KB / (shared memory of a block) blocks resident: 20 waves at
+  12 KB a 4-wave block, 16 at 16 KB, 8 at 32 KB, 4 at 49 KB. Registers cost little up to about 130 a wave, 37% of the waves at 197
+  and half at 255. Because of the previous point this rarely decides a prefill kernel here.
 
 ## Failed or dropped
 
@@ -26,6 +33,16 @@ after every experiment, kept or not. All measurements: one Radeon AI PRO R9700 a
 | 2026-12-24 | The same with a softmax reference that lags one tile | error against the FP64 oracle about 20% larger (rms 0.00213 against 0.00176) | the maximum is followed exactly: rms 0.00174 at the same speed |
 | 2026-12-24 | Wide hyper-connection down product reading the next slice ahead | 1.111 against 1.109 ms | no gain, not kept |
 | 2026-12-24 | Deferred GDN fold merged into the following round | 0.3 ms a round faster at 8 rows, 0.14 ms slower at 1 row | far below the expected 1.6 ms, dropped |
+| 2026-12-25 | Expert jobs of 32 tokens at wide widths | experts at T=16384: 15.6 against 13.6 ms | weights decoded twice as often; 64 tokens stay |
+| 2026-12-25 | Expert down results stored in schedule order, gathered by the merge | 13.68 against 13.57 ms | the scattered 32-byte stores were not the cost |
+| 2026-12-25 | Sixteen waves a block in the expert products | 14.5 against 13.6 ms | eight waves are kept (13.2 ms) |
+| 2026-12-25 | Hyper-connection slices of 1,024 tokens instead of 2,048 | cold 64K 8.39 against 8.40 s | no cache effect at either size |
+| 2026-12-25 | Per-query attention reading the next tile of keys and values ahead | cold 64K 8.41 against 8.40 s; 203 VGPRs, 11 spilled | see the lesson on power |
+| 2026-12-25 | Shared attention with query rows read from the cache in batches, which removes its 25 spills | 3.64 against 3.52 ms at width 4,096 | 248 VGPRs either way; not kept |
+| 2026-12-25 | Shared attention of 16 queries at every depth, measured again | cold 64K 8.53 against 8.40 s | deep in a 64K context the union of 16 neighbours' lists is 3 to 4.4 times one list |
+| 2026-12-25 | Attention for pairs of neighbouring queries over a merged list, the second query in the idle rows | width 4,096 at 4K to 8K context: 7.1 ms against 10.9 ms per query; deep in 64K: 10.0 against 10.9 ms; cold 64K 8.10 against 8.16 s | a pair's union is 1.2 to 1.7 times one list, and a pair's tile costs 28% more. 300 lines for 0.7%: not kept |
+| 2026-12-25 | A16 block of 256 rows by 256 tokens with 32-column slices | T=8192: 3,647 against 3,615 us | 256 rows by 128 tokens stays |
+| 2026-12-25 | A16 blocks of 256 rows on small matrices | 64-row matrix at T=8192: 78 against 48 us | 256 rows only from 2,048 rows and 2,048 tokens |
 
 ## Kept
 
@@ -36,3 +53,7 @@ after every experiment, kept or not. All measurements: one Radeon AI PRO R9700 a
 | 2026-12-24 | Block scoring in 64-query x 128-key tiles | selection 28% faster at 64K | same FP32 arithmetic and order |
 | 2026-12-24 | Injection and the next read's RMS and write dots in one pass | 8% of inject + read, about 34 ms per 16K tokens | widths above 96, bitwise equal |
 | 2026-12-24 | `--dense-prefill-activation a8` | cold 64K 8.94 -> 8.39 s | lossy, off by default. Perplexity on three texts (87K tokens): +0.42%, +0.39%, +0.19%. Agent tasks not measured |
+| 2026-12-25 | Hyper-connection up and down products that read in bulk (`up_panel`, `down_panel`) | inject + read at T=4096 1,262 -> 839 us; cold 64K 8.9 -> 8.4 s | widths above 96, bitwise equal to the kernels they replace |
+| 2026-12-25 | A16 blocks of 256 rows | T=8192: 3,951 -> 3,615 us (12,288 rows), 1,311 -> 1,176 us (2,048 rows); cold 64K 8.40 -> 8.24 s | from 2,048 tokens and 2,048 rows, same products in the same order |
+| 2026-12-25 | Eight waves a block in the expert products | experts at T=16384 13.6 -> 13.2 ms; cold 64K 8.24 -> 8.16 s | 64-token jobs, same work per wave |
+| 2026-12-25 | 256-row blocks with `--dense-prefill-activation a8` | T=8192: 2,759 -> 2,395 us; cold 64K with the option 7.61 s | same rule as the A16 blocks |
