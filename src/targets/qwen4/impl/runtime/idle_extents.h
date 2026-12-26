@@ -7,8 +7,8 @@ namespace ninfer::targets::qwen4 {
 
 [[nodiscard]] constexpr std::uint32_t idle_extent_pages(KvCacheFormat codec) noexcept {
     // The pressure unit is upstream's NVFP4 extent, 244 * 622080 = 151787520 payload bytes,
-    // rounded up to whole pages of 450560 (NVFP4) or 373760 (TQ) bytes.
-    return codec == KvCacheFormat::Nvfp4 ? 337 : 407;
+    // rounded up to whole pages of 409600 (NVFP4) or 332800 (TQ) bytes.
+    return codec == KvCacheFormat::Nvfp4 ? 371 : 457;
 }
 
 [[nodiscard]] inline std::uint32_t free_whole_extents(const PagedKVPool& pool, KvCacheFormat codec,

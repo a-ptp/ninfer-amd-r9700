@@ -200,7 +200,7 @@ public:
         f.profile_ = profile;
     }
 
-    static constexpr std::size_t page_bytes = 7040 * kPagedKVPageSize;
+    static constexpr std::size_t page_bytes = 6400 * kPagedKVPageSize;
     static constexpr std::size_t open_bytes =
         (ops::kQsaBlockTokens - 1) * ops::qsa_open_slot_bytes(kQsaLayers);
     static constexpr std::size_t bytes =

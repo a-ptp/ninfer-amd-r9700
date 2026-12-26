@@ -184,10 +184,10 @@ The layout sweep may instantiate all eight independent plane-order combinations 
 
 The Qwen4 port uses ten QSA layers in one pool (eleven with the MTP layer), with two 256-feature
 KV heads per layer. Its core uses the same NVFP4 or TQ G16 planes and orders described above. One
-additional plane per layer follows the core plane range: FP32 sealed index keys `[128,16]` per
-physical page (first dimension fastest), 128 bytes/token. Each logical page image includes all
-planes. The payload is 7,040 bytes/token for NVFP4 or 5,840 for TQ over ten layers before
-alignment and tables (7,381,975,040 or 6,123,683,840 bytes at 1,048,576 tokens, respectively).
+additional plane per layer follows the core plane range: BF16 sealed index keys `[128,16]` per
+physical page (first dimension fastest), 64 bytes/token. Each logical page image includes all
+planes. The payload is 6,400 bytes/token for NVFP4 or 5,200 for TQ over ten layers before
+alignment and tables (6,710,886,400 or 5,452,595,200 bytes at 1,048,576 tokens, respectively).
 The sealed view uses the same allocation and mapping generation as the core, never a second
 table, entitlement or frontier. Raw core K and scale order is the R9700 profile, not
 interchangeable with upstream's QSA views.
@@ -230,10 +230,11 @@ Every continuation image ends with the open block: the ring entries of slots
 `[4*floor(F/4), F)` on every layer, at most three slots of 268 bytes per layer (8,040 bytes
 reserved for ten layers, `F mod 4` slots represented). Pack, unpack and the direct fork copy them
 with the fixed state, and a restore writes them into the destination lane's ring row before the
-frontier is installed. This is image version 2.
+frontier is installed. Image version 3 has this layout with BF16 sealed keys; an image or disk
+store of an older version is refused.
 
-Retained RAM images transfer `ceil(F/64)` complete 50-plane pages (450,560 bytes per NVFP4 page,
-373,760 per TQ page), plus the ledger and current continuation. Only tokens `< F` and `floor(F/4)` sealed
+Retained RAM images transfer `ceil(F/64)` complete 50-plane pages (409,600 bytes per NVFP4 page,
+332,800 per TQ page), plus the ledger and current continuation. Only tokens `< F` and `floor(F/4)` sealed
 blocks are visible. Optional rewrite/rollback images add fixed state, not duplicate pages. Each
 fixed image carries 65,041,256 payload bytes without a drafter, or 75,690,856 with the active ring
 and a width-eight tap field; RAM adds a 256-byte versioned metadata area per image. Restore uses
@@ -267,7 +268,7 @@ full frontier and rechecks and claims the committed disk generation through rele
 has removed it, expiry captures the image again. Ordinary RAM captures also request write-behind
 while other lanes decode; release of a claimed idle capture re-arms the worker. The idle pressure
 unit is upstream's 151,787,520 payload bytes rounded up to a high-end-aligned full physical range of
-337 NVFP4 pages (21,568 tokens) or 407 TQ pages (26,048 tokens).
+371 NVFP4 pages (23,744 tokens) or 457 TQ pages (29,248 tokens).
 Ignore the low remainder and count a range only when all its page IDs are free.
 
 Live suspension adds the mapped-page floor (including any speculative tail), any existing rewrite
@@ -277,8 +278,12 @@ can shrink only future entitlement; restored pages beyond `F` still publish no i
 block. A live image borrows a secured credit and has no prefix index entry or disk path.
 
 Each sealed index key pools four consecutive raw projections in slot order, with a BF16 cast
-before FP32 norm and RoPE at the first slot. Only a write to the fourth slot seals or re-seals a
-block. Index sealing uses the upstream FP64 angle reduction; core Q/K use FP32 angle formation
+before FP32 norm and RoPE at the first slot. The page stores that FP32 result rounded to BF16
+(nearest, ties to even). This is a deliberate deviation from upstream's FP32 scoring inputs, made
+to halve the plane: it is lossy, a block near the selection cutoff may be exchanged for its
+neighbour in rank, and its effect is judged by an NLL comparison. Only a write to the fourth slot
+seals or re-seals a block.
+Index sealing uses the upstream FP64 angle reduction; core Q/K use FP32 angle formation
 and BF16 output. See [`qsa.h`](../../include/ninfer/ops/qsa.h) for the two precision profiles.
 
 Core and index become pending together after each layer's append. Captured readers take the
@@ -297,7 +302,8 @@ or failed rows cannot publish.
 
 Selection uses the pending layer on the same stream as append. It normalizes and rotates each
 of four BF16 index-query heads with the same FP64-reduced index RoPE as sealing, then computes
-FP32 dots against the sealed keys through the lane table. Each head's dot is rectified before
+FP32 dots against the stored BF16 sealed keys (widened exactly) through the lane table. Each
+head's dot is rectified before
 summing, then divided by `sqrt(128)` (omitted for ranking). The checkpoint's `indexer_budget=2048`
 is in **tokens**, so the default selects **512 complete blocks**. Budgets of 1024 and 2048
 **blocks** are wider runtime choices. No sink or recent complete blocks are exempt from ranking.
@@ -309,7 +315,8 @@ logical token IDs are emitted in ascending order, followed by the incomplete cau
 the tie winner. Compare membership as sets, not output order or a particular HF cutoff tie winner.
 The logical score is shared, but BF16 HF forms RoPE angles in FP32 and rounds RMSNorm outputs,
 rotary coefficients, products, and sums to BF16 before the FP32 score. HIP retains FP32 normalized
-and rotated vectors and reduces angles in FP64. Long positions or close cutoffs can therefore
+and rotated queries, rounds only the finished sealed key to BF16, and reduces angles in FP64.
+Long positions or close cutoffs can therefore
 produce different winners even without ties. Decode/verify and prefill also associate FP32 dots
 differently; their near-cutoff membership need not agree even though each route is deterministic.
 

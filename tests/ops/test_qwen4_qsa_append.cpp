@@ -68,6 +68,14 @@ std::uint16_t word(float value) {
     return static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
 }
 
+// Nearest BF16, ties to even, taken from the FP64 value itself (not through an FP32 rounding).
+std::uint16_t word(double value) {
+    const auto low = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(static_cast<float>(value)) >> 16U);
+    const auto high = static_cast<std::uint16_t>(low + 1U); // sign-magnitude: the next larger magnitude
+    const double below = std::abs(value - bf16(low)), above = std::abs(value - bf16(high));
+    return below < above || (below == above && low % 2 == 0) ? low : high;
+}
+
 using Position = std::array<std::int32_t, 3>;
 using Core = std::array<std::uint16_t, 2 * kCore>;
 using Index = std::array<std::uint16_t, kIndex>;
@@ -517,7 +525,7 @@ public:
         const std::size_t sc = codec_ == KvCacheFormat::Nvfp4 ? 16 : 2;
         const std::size_t k_bytes = 2 * kPage * 128, v_bytes = 2 * kPage * vc;
         const std::size_t scale_bytes = 2 * kPage * sc;
-        constexpr auto sealed_bytes = (kPage / 4) * kIndex * sizeof(float);
+        constexpr auto sealed_bytes = (kPage / 4) * kIndex * sizeof(std::uint16_t);
         for (int layer = 0; layer < kLayers; ++layer) {
             const auto& ref = oracles_[row][layer];
             std::vector<unsigned char> core(k_bytes + v_bytes + 2 * scale_bytes);
@@ -553,12 +561,16 @@ public:
                 const bool hf = row == 0 && layer == 0 && page == 0 && block == 0 && written >= 4 &&
                                 ref.tokens[0].pos[0] == qsa::kQsaMaximumContext - 4;
                 for (int f = 0; f < kIndex; ++f) {
-                    float actual;
-                    std::memcpy(&actual, side + (block * kIndex + f) * sizeof(float), sizeof(float));
+                    std::uint16_t stored;
+                    std::memcpy(&stored, side + (block * kIndex + f) * sizeof(stored), sizeof(stored));
+                    const float actual = bf16(stored);
                     const double expected = ref.sealed[page * (kPage / 4) + block][f];
-                    if (block >= written / 4) require(actual == 0.0F, "incomplete block was sealed");
-                    else require(std::abs(actual - expected) <= 3.e-6 + std::abs(expected) * 2.e-6,
-                                 "sealed key differs from FP64 norm/RoPE oracle");
+                    // The page holds BF16_rne of an FP32 key within the FP32 tolerance of the
+                    // oracle, so it lies between the roundings of that interval's two ends.
+                    const double slack = 3.e-6 + std::abs(expected) * 2.e-6;
+                    if (block >= written / 4) require(stored == 0, "incomplete block was sealed");
+                    else require(bf16(word(expected - slack)) <= actual && actual <= bf16(word(expected + slack)),
+                                 "sealed key differs from the BF16-rounded FP64 norm/RoPE oracle");
                     if (hf) require(std::abs(actual - bf16(kHfSealed[f])) <= (f < 64 ? 0.085F : 0.009F),
                                     "sealed key differs from HF BF16 at position 1,048,572");
                 }
@@ -701,7 +713,7 @@ private:
     }
 
     std::size_t page_bytes() const {
-        return (codec_ == KvCacheFormat::Nvfp4 ? 7040U : 5840U) * kPage;
+        return (codec_ == KvCacheFormat::Nvfp4 ? 6400U : 5200U) * kPage;
     }
     KvCacheFormat codec_;
     hipStream_t stream_;
@@ -871,8 +883,8 @@ void timing(KvCacheFormat codec, hipStream_t stream) {
 }
 
 void qualify_native_plan() {
-    for (const auto [codec, expected] : {std::pair{KvCacheFormat::Nvfp4, 7'381'975'040ULL},
-                                        std::pair{KvCacheFormat::TqK4V3, 6'123'683'840ULL}}) {
+    for (const auto [codec, expected] : {std::pair{KvCacheFormat::Nvfp4, 6'710'886'400ULL},
+                                        std::pair{KvCacheFormat::TqK4V3, 5'452'595'200ULL}}) {
         LayoutBuilder builder;
         const auto plan = state::plan_qsa_cache(builder, codec, 1'048'576, 16'384, kBatch);
         require(plan.storage.payload_bytes() == expected && builder.finish() > expected &&

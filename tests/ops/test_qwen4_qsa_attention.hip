@@ -71,11 +71,11 @@ __global__ void fill(T* p, unsigned size, unsigned mode) {
         p[i] = static_cast<T>(bits(i, mode));
 }
 
-__global__ void fill_index(float* p, int pages, int rows) {
+__global__ void fill_index(hip_bfloat16* p, int pages, int rows) {
     for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < pages * 16 * 128;
          i += static_cast<int>(gridDim.x * blockDim.x)) {
         const int block = ((pages - 1 - i / (128 * 16)) / rows * 16 + i / 128 % 16);
-        p[i]            = i % 128 == 110 ? index_key(block) : 0.F;
+        p[i]            = hip_bfloat16(i % 128 == 110 ? index_key(block) : 0.F); // exact
     }
 }
 
@@ -146,7 +146,7 @@ struct Cache {
             put(static_cast<Bytes*>(nullptr), core.value_scale_pages, 3);
         }
         hipLaunchKernelGGL(fill_index, dim3(256), dim3(256), 0, stream,
-                           static_cast<float*>(layer.block_keys().data),
+                           static_cast<hip_bfloat16*>(layer.block_keys().data),
                            static_cast<int>(shape.page_group_count), rows);
         HIP_CHECK(hipGetLastError());
         HIP_CHECK(hipStreamSynchronize(stream));

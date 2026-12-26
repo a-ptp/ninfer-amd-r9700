@@ -8,7 +8,7 @@ namespace {
 
 // The generic pool has a 64-slot axis in every plane. A sealed-key page uses that axis
 // only for storage; the typed view below exposes sixteen 128-feature vectors instead.
-constexpr PagedKVPlaneSpec kSealedPlane{DType::FP32, kQsaIndexHeadDim / kQsaBlockTokens, 1};
+constexpr PagedKVPlaneSpec kSealedPlane{DType::BF16, kQsaIndexHeadDim / kQsaBlockTokens, 1};
 
 void check_core_spec(const Fp8KInt4VPagedKVSpec& core) {
     using enum Fp8KInt4VPlaneLayout;

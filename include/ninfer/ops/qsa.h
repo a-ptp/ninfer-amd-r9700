@@ -97,7 +97,7 @@ private:
 
     const PagedKVPool* pool_;
     Fp8KInt4VPagedKVLayerView core_;
-    Tensor block_keys_;   // FP32 [128,16,physical_pages], one key per four slots
+    Tensor block_keys_;   // BF16 [128,16,physical_pages], one key per four slots
     QsaOpenBlocks open_;
     DeviceSpan open_storage_;
 };
@@ -166,9 +166,10 @@ void qsa_complete_append(const QsaAppendPanel& panel, hipStream_t stream);
  *
  * Seal first: for each active last slot of a four-token block, compute
  * BF16_rne((k0+k1+k2+k3)*0.25) in FP32 slot order, then FP32 zero-centered RMSNorm (BF16
- * weight [128]) and RoPE at the block's first slot. Store the sealed vector as FP32. A slot
- * at or past the row's first position takes its BF16 index_k [128,W,B] and positions from the
- * panel; an earlier slot (at most three) from the open-block ring. Unlike core Q/K, index
+ * weight [128]) and RoPE at the block's first slot. Store the sealed vector as BF16_rne of
+ * that FP32 result (lossy; upstream scores the FP32 vector). A slot at or past the row's
+ * first position takes its BF16 index_k [128,W,B] and positions from the panel; an earlier
+ * slot (at most three) from the open-block ring. Unlike core Q/K, index
  * sealing follows upstream's FP64 angle formation and modulo-2pi reduction before FP32
  * sin/cos, with no BF16 cast between norm and rotation. Both profiles use 32 rotate-half
  * pairs with angle position[pair%3] * 1e7^(-pair/32). An overwrite of the last slot
@@ -204,9 +205,9 @@ void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k,
  * [128,4,W,B] and q_norm [128] are represented projections and a zero-centered gamma.
  * Normalize each head (epsilon 1e-6) and apply FP64-reduced index RoPE at its own
  * panel position as in sealing, without an intermediate BF16 cast. Rank the sealed
- * FP32 keys by sum_h max(0, dot(q_h, key)) / sqrt(128), using FP32 dots and the
- * unscaled sum for ranking. Only floor((slot+1)/4) blocks are visible, even when
- * later verify columns have sealed more. Exact FP32 ties prefer smaller logical IDs
+ * keys (stored BF16, widened exactly to FP32) by sum_h max(0, dot(q_h, key)) / sqrt(128),
+ * using FP32 dots and the unscaled sum for ranking. Only floor((slot+1)/4) blocks are
+ * visible, even when later verify columns have sealed more. Exact FP32 ties prefer smaller logical IDs
  * within each route; different FP32 dot reduction orders need not agree near the cutoff.
  *
  * This is the upstream arithmetic profile, not BF16 Transformers parity. HF uses

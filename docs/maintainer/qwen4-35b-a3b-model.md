@@ -90,7 +90,9 @@ reduced FP32 V output before the gate. The indexer is not quantized or Hadamard-
 Only the accepted frontier makes a provisional sealed key visible. An unfinished block may
 share a mapped page with rejected bytes; selection consults the causal complete-block count,
 and overwriting the block's fourth slot re-seals it from the current raw keys. Pages store
-only the sealed FP32 key (128 bytes per token and layer). The raw keys and positions of the
+only the sealed key in BF16 (64 bytes per token and layer): the FP32 result of sealing rounded
+to nearest even, a deliberate lossy deviation from FP32 scoring inputs, so blocks near the
+selection cutoff may swap. The raw keys and positions of the
 newest slots stay in a small per-lane ring until their block is sealed, and the unsealed
 block's entries travel with every continuation image. The bounded
 selector, typed page reads, separate core/index arithmetic profiles and failure rules are in

@@ -187,7 +187,7 @@ __global__ void prepare_keys(Columns cols, const hip_bfloat16* k, const hip_bflo
 
 // Runs before prepare_keys of the same append: a slot before the row's first position is
 // read from the ring as the previous appends left it, a later one from this panel.
-__global__ void seal_blocks(Columns cols, const hip_bfloat16* index_k, Ring ring, float* sealed_pages,
+__global__ void seal_blocks(Columns cols, const hip_bfloat16* index_k, Ring ring, hip_bfloat16* sealed_pages,
                             const hip_bfloat16* weight) {
     const int row = static_cast<int>(blockIdx.y);
     const int col = static_cast<int>(blockIdx.x) * kSealWaves + static_cast<int>(threadIdx.x) / kWave;
@@ -235,6 +235,14 @@ __global__ void seal_blocks(Columns cols, const hip_bfloat16* index_k, Ring ring
     const float first_half = x[0];
     x[0] = first_half * cosine - x[1] * sine;
     x[1] = x[1] * cosine + first_half * sine;
+    // The page keeps BF16_rne of the FP32 key. Rounding keeps a nonfinite value nonfinite, so
+    // the test below also covers the FP32 result.
+    hip_bfloat16 stored[kQsaIndexHeadDim / kWave];
+#pragma unroll
+    for (int group = 0; group < kQsaIndexHeadDim / kWave; ++group) {
+        stored[group] = hip_bfloat16(x[group]);
+        x[group] = static_cast<float>(stored[group]);
+    }
     if (__ballot(!isfinite(norm2) || !isfinite(x[0]) || !isfinite(x[1]) || !isfinite(x[2]) ||
                  !isfinite(x[3])) != 0) {
         if (lane == 0) atomicOr(&cols.results[row].status, Fp8Int4KvAppendNonfiniteInput);
@@ -243,7 +251,7 @@ __global__ void seal_blocks(Columns cols, const hip_bfloat16* index_k, Ring ring
     auto* sealed = sealed_pages + (page * kQsaPageBlocks + first / kQsaBlockTokens) * kQsaIndexHeadDim;
 #pragma unroll
     for (int group = 0; group < kQsaIndexHeadDim / kWave; ++group)
-        sealed[lane + group * kWave] = x[group];
+        sealed[lane + group * kWave] = stored[group];
 }
 
 template <class T> bool aligned(const void* ptr) {
@@ -395,7 +403,7 @@ void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k,
     }
     hipLaunchKernelGGL(seal_blocks, dim3((w + kSealWaves - 1) / kSealWaves, b),
                        dim3(kSealWaves * kWave), 0, stream, cols, index, ring,
-                       static_cast<float*>(layer.block_keys().data),
+                       static_cast<hip_bfloat16*>(layer.block_keys().data),
                        static_cast<const hip_bfloat16*>(index_k_norm.data));
     HIP_CHECK(hipGetLastError());
     hipLaunchKernelGGL(prepare_keys, dim3(w * heads, b), dim3(dim), 0, stream, cols,
