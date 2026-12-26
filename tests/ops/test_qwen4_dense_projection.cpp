@@ -608,7 +608,8 @@ void qwen4_dense_projection_cold(const DeviceContext& device) {
 }
 
 void qwen4_dense_projection_a8(const DeviceContext& device) {
-    for (const int tokens : {1024, 1100}) {
+    // 2100 tokens take the 256-row blocks, with a partial last token tile.
+    for (const int tokens : {1024, 1100, 2100}) {
         check_a8(device, 12288, 2048, {8192, 4096}, tokens);
         check_a8(device, 9216, 2048, {4096, 512, 4096, 512}, tokens);
         check_a8(device, 2048, 4096, {2048}, tokens);

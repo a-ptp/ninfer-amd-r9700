@@ -448,13 +448,17 @@ __global__ __launch_bounds__(TileT / 16U * 4U * kWave) void tiled(Projection p) 
 
 // tiled for wide panels: the same products in the same order, so the same bits. A wave holds four
 // result tiles, which uses each staged fragment twice, and the next slice is read from memory
-// while this one multiplies.
+// while this one multiplies. A block is TileN rows by TileT tokens; each wave owns 32 rows of a
+// quarter of the tokens. More rows a block means fewer reads of the same inputs: 256 rows pay off
+// from about 2,048 tokens on matrices with thousands of rows, and cost time on small ones.
 constexpr unsigned kPanelMinTokens = 256;
+constexpr unsigned kPanelTallTokens = 2048, kPanelTallRows = 2048;
 
-template <bool Fp8, bool Fp32, bool Split>
-__global__ __launch_bounds__(256) void paneled(Projection p) {
-    constexpr unsigned TileT = 128, TileN = 64, TileK = 64, Chunks = TileK / 8U, Threads = 256;
+template <bool Fp8, bool Fp32, bool Split, unsigned TileN = 64, unsigned TileT = 128, unsigned TileK = 64>
+__global__ __launch_bounds__(TileN * 4U) void paneled(Projection p) {
+    constexpr unsigned Chunks = TileK / 8U, Threads = TileN * 4U, RowGroups = TileN / 32U, Panels = TileT / 64U;
     constexpr unsigned Weights = TileN * Chunks / Threads, Inputs = TileT * Chunks / Threads;
+    static_assert(Weights * Threads == TileN * Chunks && Inputs * Threads == TileT * Chunks);
     __shared__ Bf16Fragment input_tile[TileT][Chunks + 1U];
     __shared__ Bf16Fragment weight_tile[TileN][Chunks + 1U];
     const unsigned thread     = threadIdx.x;
@@ -463,8 +467,8 @@ __global__ __launch_bounds__(256) void paneled(Projection p) {
     const unsigned half       = thread % kWave / 16U;
     const unsigned row_base   = blockIdx.x * TileN;
     const unsigned token_base = blockIdx.y * TileT;
-    const unsigned first_row  = wave % 2U * 32U + axis;
-    const unsigned first_in   = wave / 2U * 32U;
+    const unsigned first_row  = wave % RowGroups * 32U + axis;
+    const unsigned first_in   = wave / RowGroups * (Panels * 16U);
     decltype(load_stored<Fp8>(p, 0)) stored[Weights];
     Bf16Fragment input[Inputs];
     const auto fetch = [&](unsigned base) {
@@ -479,7 +483,7 @@ __global__ __launch_bounds__(256) void paneled(Projection p) {
             input[q] = load_bf16(p.x + static_cast<std::size_t>(t) * p.columns + base + i % Chunks * 8U);
         }
     };
-    F32Fragment accum[2][2]{};
+    F32Fragment accum[Panels][2]{};
     fetch(0);
     for (unsigned base = 0; base < p.columns; base += TileK) {
 #pragma unroll
@@ -498,24 +502,26 @@ __global__ __launch_bounds__(256) void paneled(Projection p) {
 #pragma unroll
         for (unsigned step = 0; step < TileK / 16U; ++step) {
             const unsigned k = step * 2U + half;
-            const Bf16Fragment x[2]{input_tile[first_in + axis][k], input_tile[first_in + 16U + axis][k]};
             const Bf16Fragment w[2]{weight_tile[first_row][k], weight_tile[first_row + 16U][k]};
 #pragma unroll
-            for (int t = 0; t < 2; ++t)
+            for (unsigned t = 0; t < Panels; ++t) {
+                const Bf16Fragment x = input_tile[first_in + t * 16U + axis][k];
 #pragma unroll
                 for (int r = 0; r < 2; ++r)
-                    accum[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(x[t], w[r], accum[t][r]);
+                    accum[t][r] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(x, w[r], accum[t][r]);
+            }
         }
         __syncthreads();
     }
-    const auto out = destination<Split>(p, row_base);
+    // A wave's 32 rows lie in one plane: planes are multiples of 64 rows.
+    const auto out = destination<Split>(p, row_base + first_row - axis);
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const unsigned n = row_base + first_row + r * 16U;
         if (n >= p.rows) continue;
         const float scale = row_scale<Fp8>(p, n);
 #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+        for (unsigned t = 0; t < Panels; ++t) {
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const unsigned token = token_base + first_in + t * 16U + half * 8U + j;
@@ -554,8 +560,13 @@ void launch(const Projection& p, hipStream_t stream) {
     } else if (p.tokens < kPanelMinTokens) {
         launch_tiled<Fp8, Fp32, Split, 64>(p, stream);
     } else {
-        hipLaunchKernelGGL((paneled<Fp8, Fp32, Split>), dim3((p.rows + 63U) / 64U, (p.tokens + 127U) / 128U),
-                           dim3(256), 0, stream, p);
+        // Wide panels of large matrices: four times the rows a block, so a quarter of the input reads.
+        if (p.tokens >= kPanelTallTokens && p.rows >= kPanelTallRows)
+            hipLaunchKernelGGL((paneled<Fp8, Fp32, Split, 256>), dim3((p.rows + 255U) / 256U, (p.tokens + 127U) / 128U),
+                               dim3(1024), 0, stream, p);
+        else
+            hipLaunchKernelGGL((paneled<Fp8, Fp32, Split, 64>), dim3((p.rows + 63U) / 64U, (p.tokens + 127U) / 128U),
+                               dim3(256), 0, stream, p);
     }
     HIP_CHECK(hipGetLastError());
 }
@@ -602,9 +613,9 @@ __global__ __launch_bounds__(256) void encode_input(const std::uint16_t* x, Enco
 }
 
 // paneled with byte operands: the same tiles and read-ahead, twice the columns a slice.
-template <bool Split>
-__global__ __launch_bounds__(256) void paneled_a8(Projection p, EncodedInput x) {
-    constexpr unsigned TileT = 128, TileN = 64, TileK = 128, Chunks = TileK / 8U, Threads = 256;
+template <bool Split, unsigned TileN = 64>
+__global__ __launch_bounds__(TileN * 4U) void paneled_a8(Projection p, EncodedInput x) {
+    constexpr unsigned TileT = 128, TileK = 128, Chunks = TileK / 8U, Threads = TileN * 4U, RowGroups = TileN / 32U;
     constexpr unsigned Weights = TileN * Chunks / Threads, Inputs = TileT * Chunks / Threads;
     __shared__ PackedFp8 input_tile[TileT][Chunks + 1U];
     __shared__ PackedFp8 weight_tile[TileN][Chunks + 1U];
@@ -614,8 +625,8 @@ __global__ __launch_bounds__(256) void paneled_a8(Projection p, EncodedInput x) 
     const unsigned half       = thread % kWave / 16U;
     const unsigned row_base   = blockIdx.x * TileN;
     const unsigned token_base = blockIdx.y * TileT;
-    const unsigned first_row  = wave % 2U * 32U + axis;
-    const unsigned first_in   = wave / 2U * 32U;
+    const unsigned first_row  = wave % RowGroups * 32U + axis;
+    const unsigned first_in   = wave / RowGroups * 32U;
     PackedFp8 stored[Weights], input[Inputs];
     const auto fetch = [&](unsigned base) {
 #pragma unroll
@@ -659,7 +670,7 @@ __global__ __launch_bounds__(256) void paneled_a8(Projection p, EncodedInput x) 
         }
         __syncthreads();
     }
-    const auto out = destination<Split>(p, row_base);
+    const auto out = destination<Split>(p, row_base + first_row - axis);
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
 #pragma unroll
@@ -860,11 +871,16 @@ void a8_projection(const Tensor& x, const Weight& w, std::span<const Tensor> out
     else
         hipLaunchKernelGGL((encode_input<4096>), groups, dim3(256), 0, stream, p.x, encoded, p.tokens);
     HIP_CHECK(hipGetLastError());
-    const dim3 tiles((p.rows + 63U) / 64U, (p.tokens + 127U) / 128U);
-    if (p.count > 1U)
-        hipLaunchKernelGGL((paneled_a8<true>), tiles, dim3(256), 0, stream, p, encoded);
-    else
-        hipLaunchKernelGGL((paneled_a8<false>), tiles, dim3(256), 0, stream, p, encoded);
+    const bool tall = p.tokens >= kPanelTallTokens && p.rows >= kPanelTallRows;
+    const unsigned tile_rows = tall ? 256U : 64U;
+    const dim3 tiles((p.rows + tile_rows - 1U) / tile_rows, (p.tokens + 127U) / 128U), threads(tile_rows * 4U);
+    if (p.count > 1U) {
+        if (tall) hipLaunchKernelGGL((paneled_a8<true, 256>), tiles, threads, 0, stream, p, encoded);
+        else hipLaunchKernelGGL((paneled_a8<true, 64>), tiles, threads, 0, stream, p, encoded);
+    } else {
+        if (tall) hipLaunchKernelGGL((paneled_a8<false, 256>), tiles, threads, 0, stream, p, encoded);
+        else hipLaunchKernelGGL((paneled_a8<false, 64>), tiles, threads, 0, stream, p, encoded);
+    }
     HIP_CHECK(hipGetLastError());
 }
 
