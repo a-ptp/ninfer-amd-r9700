@@ -195,6 +195,8 @@ public:
     };
 
     [[nodiscard]] DirectFile retain_direct_file() const;
+    // A direct-I/O handle to another immutable file (records kept outside the artifact).
+    [[nodiscard]] static DirectFile open_direct_file(const std::filesystem::path& path);
 
     explicit Reader(const std::filesystem::path& path);
     ~Reader();

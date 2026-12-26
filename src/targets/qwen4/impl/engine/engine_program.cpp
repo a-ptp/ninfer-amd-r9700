@@ -170,6 +170,7 @@ struct EngineProgram::Impl {
                 (opts.dense_prefill_a8 ? "/dense-a8" : "") +
                 (opts.block_score_bf16 ? "/score-bf16" : "") +
                 (opts.mtp ? "/mtp" : "") +
+                (experts.variant().empty() ? "" : "/" + experts.variant()) +
                 "/image/taps-next-read-v1/" + std::to_string(ContinuationHeader::kVersion) + "/" +
                 std::to_string(opts.draft_tokens.value_or(-1)) + "/" +
                 program.ngram_content_identity() + "/" + identity.frontend;

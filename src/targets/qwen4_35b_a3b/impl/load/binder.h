@@ -41,6 +41,7 @@ public:
 private:
     artifact::MaterializedArtifact dense_;
     qwen4::ExpertRecordRange experts_;
+    DeviceBuffer fitq_side_; // FITQ 2.0 side file, when NINFER_FITQ_EXPERTS names one
     qwen4::ModelView view_{};
     qwen4::NgramHashConstants ngram_{};
     qwen3::FrontendResources frontend_;

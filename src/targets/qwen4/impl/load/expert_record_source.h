@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace ninfer::targets::qwen4 {
 
@@ -22,6 +24,12 @@ struct ExpertRecordRange {
     std::uint64_t bytes           = 0;
     std::uint64_t record_count    = 0;
     std::uint64_t record_bytes    = 0;
+    // Optional: the leading bytes of each record that are read at run time (256-byte multiples,
+    // at most record_bytes). Resident copies keep only those. Empty: whole records.
+    std::vector<std::uint32_t> used_bytes;
+    // Not empty when the records are not the artifact's own: names them in the disk-cache
+    // fingerprint.
+    std::string variant;
 };
 
 class ExpertRecordSource {
@@ -37,6 +45,11 @@ public:
     void stream(const Sink& sink) const;
 
     [[nodiscard]] std::size_t record_count() const noexcept { return range_.record_count; }
+    // Empty when every record is used whole.
+    [[nodiscard]] std::span<const std::uint32_t> used_bytes() const noexcept {
+        return range_.used_bytes;
+    }
+    [[nodiscard]] const std::string& variant() const noexcept { return range_.variant; }
 
 private:
     const ExpertRecordRange& range_;
