@@ -28,7 +28,7 @@ struct Instance {
     using Package = qwen4_35b_a3b::Package;
     struct Loaded {
         Loaded(const artifact::Reader& reader, DeviceContext& device,
-               artifact::LoadProgress* progress, bool enable_dflash);
+               artifact::LoadProgress* progress, bool enable_dflash, bool enable_mtp = false);
         LoadedModel model;
         qwen3::Frontend frontend;
     };

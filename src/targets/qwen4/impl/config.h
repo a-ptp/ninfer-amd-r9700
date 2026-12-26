@@ -16,7 +16,9 @@ inline constexpr std::int32_t kHidden = kHyperConnection.hidden;
 inline constexpr std::int32_t kLayers = Geometry::layers;
 inline constexpr std::int32_t kVocabRows = Geometry::vocab_rows;
 inline constexpr std::int32_t kTokenDomain = Geometry::token_domain;
-inline constexpr std::int32_t kMaxLanes = 12;
+inline constexpr std::int32_t kMaxLanes = 16;
+// The compact verify kernels take at most this many packed columns (rows x width) a round.
+inline constexpr std::int32_t kVerifyMaxColumns = 96;
 inline constexpr std::int32_t kMaxPrefillChunk = 16384;
 inline constexpr std::int32_t kMaxContext = 1048576;
 inline constexpr float kRmsEpsilon = 1.0e-6F;
@@ -25,6 +27,10 @@ inline constexpr float kRmsEpsilon = 1.0e-6F;
 inline constexpr std::int32_t kAttentionInterval = 4;
 inline constexpr std::int32_t kQsaLayers = kLayers / kAttentionInterval;
 inline constexpr std::int32_t kGdnLayers = kLayers - kQsaLayers;
+// With the MTP companion its one attention layer is one more layer of the QSA page group, after
+// the trunk's. Entry s of that layer pairs the token at slot s with the hidden state at s - 1.
+inline constexpr std::int32_t kMtpQsaLayer      = kQsaLayers;
+inline constexpr std::int32_t kMaxQsaPoolLayers = kQsaLayers + 1;
 [[nodiscard]] constexpr bool is_qsa_layer(std::int32_t layer) {
     return layer % kAttentionInterval == kAttentionInterval - 1;
 }
@@ -85,6 +91,7 @@ inline constexpr std::int32_t kDflashFeatures = kDflashLayers * kHidden;
 inline constexpr std::int32_t kDflashWindow = 2048;
 inline constexpr std::int32_t kDflashWidth = 8;
 inline constexpr std::int32_t kDflashMaxK = kDflashWidth - 1;
+inline constexpr std::uint32_t kMtpMaxK = 5; // product::kMaximumMtpDraftTokens
 inline constexpr std::int32_t kDflashHeadDim = 128;
 inline constexpr std::int32_t kDflashQueryHeads = 16;
 inline constexpr std::int32_t kDflashKvHeads = 2;
