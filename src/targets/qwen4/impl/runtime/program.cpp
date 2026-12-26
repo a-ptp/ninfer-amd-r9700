@@ -147,6 +147,7 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
                                      : DeviceBuffer{}),
       draft_ceiling_(o.draft_tokens.value_or(0)), adaptive_draft_(o.adaptive_draft) {
     forward_.dense_a8_ = o.dense_prefill_a8;
+    forward_.block_score_bf16_ = o.block_score_bf16;
     if (!o.expert_route_profile.empty()) {
         forward_.route_profile_ = std::make_unique<ExpertRouteProfile>(o.expert_route_profile);
     }

@@ -303,6 +303,79 @@ score_panel(Columns c, const float* normalized, int start, int count, int bound,
             }
 }
 
+// score_panel with 16-bit operands: queries and keys are rounded once to BF16 and multiplied with
+// matrix instructions. Scores differ from the FP32 ones in about the fourth digit, so a block at
+// the edge of the budget can be exchanged for its neighbour in rank. A wave owns four queries'
+// heads and all keys of the tile; a lane holds one key's scores for two queries.
+using Bf16x8 = short __attribute__((ext_vector_type(8)));
+using Fp32x8 = float __attribute__((ext_vector_type(8)));
+__global__ void __launch_bounds__(kPanelThreads)
+score_panel_bf16(Columns c, const float* normalized, int start, int count, int bound, int budget,
+                 float* scores) {
+    constexpr int waves = kPanelThreads / kWave, slice = kWave;
+    constexpr int wave_keys = kPanelKeys / waves, wave_rows = kPanelQueries * kHeads / waves;
+    constexpr int key_tiles = kPanelKeys / 16, pitch = slice + 8;
+    static_assert(wave_rows == 16 && kHeads == 4 && kQsaPageBlocks % wave_keys == 0);
+    __shared__ alignas(16) short keys[kPanelKeys][pitch];
+    __shared__ alignas(16) short queries[kPanelQueries * kHeads][pitch];
+    __shared__ int limits[kPanelQueries];
+    __shared__ int tile_limit;
+    const int q0 = static_cast<int>(blockIdx.y) * kPanelQueries;
+    const int b0 = static_cast<int>(blockIdx.x) * kPanelKeys;
+    const int t = static_cast<int>(threadIdx.x), lane = t % kWave, wave = t / kWave;
+    const int axis = lane % 16, half = lane / 16;
+    if (t < kPanelQueries) limits[t] = q0 + t < count ? ranked(c, start + q0 + t, budget) : 0;
+    if (t == 0) {
+        const int last = min(min(q0 + kPanelQueries, count), c.results[0].count - start) - 1;
+        tile_limit = last >= q0 ? ranked(c, start + last, budget) : 0;
+    }
+    __syncthreads();
+    const int last = tile_limit;
+    if (b0 >= last) return;
+    const auto round = [](float v) { // nearest even; the operands are finite and far from overflow
+        const unsigned bits = __float_as_uint(v);
+        return static_cast<short>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
+    };
+    const int key0 = wave * wave_keys, row0 = wave * wave_rows;
+    const float* key_src = b0 + key0 < last ? key_ptr(c, table(c, 0), b0 + key0) + lane : nullptr;
+    const float* q_src = normalized + (start + q0) * kQuery + row0 * kDim + lane;
+    Fp32x8 dot[key_tiles]{};
+#pragma unroll 1
+    for (int f0 = 0; f0 < kDim; f0 += slice) {
+#pragma unroll
+        for (int j = 0; j < wave_keys; ++j)
+            keys[key0 + j][lane] = b0 + key0 + j < last ? round(key_src[j * kDim + f0]) : short(0);
+#pragma unroll
+        for (int j = 0; j < wave_rows; ++j)
+            queries[row0 + j][lane] = q0 + (row0 + j) / kHeads < count ? round(q_src[j * kDim + f0]) : short(0);
+        __syncthreads();
+#pragma unroll
+        for (int step = 0; step < slice / 16; ++step) {
+            const int k = step * 16 + half * 8;
+            const auto x = *reinterpret_cast<const Bf16x8*>(&queries[row0 + axis][k]);
+#pragma unroll
+            for (int g = 0; g < key_tiles; ++g)
+                dot[g] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                    x, *reinterpret_cast<const Bf16x8*>(&keys[g * 16 + axis][k]), dot[g]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int g = 0; g < key_tiles; ++g) {
+        const int b = b0 + g * 16 + axis;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int q = wave * (wave_rows / kHeads) + half * 2 + i;
+            if (b < limits[q]) {
+                float sum = 0.0F;
+#pragma unroll
+                for (int h = 0; h < kHeads; ++h) sum += fmaxf(0.0F, dot[g][i * kHeads + h]);
+                scores[(q0 + q) * bound + b] = sum;
+            }
+        }
+    }
+}
+
 __device__ unsigned score_key(float score) { return __float_as_uint(score); }
 
 // Radix-select the exact kth FP32 score without sorting entire rows or storing a
@@ -517,7 +590,7 @@ std::size_t qsa_index_select_workspace_bytes(int width, int rows, int max_visibl
 void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppendPanel& panel,
                       const QsaPagedLayer& layer, QsaSelectBudget budget, int max_visible_tokens,
                       const Tensor& selected_ids, const Tensor& selected_count, DeviceSpan scratch,
-                      hipStream_t stream) {
+                      hipStream_t stream, QsaBlockScore score) {
     const int w = panel.slots.ne[0], b = panel.slots.ne[1];
     const auto p = plan(w, b, max_visible_tokens, budget);
     const auto& tables = layer.block_tables();
@@ -571,8 +644,13 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
     for (int start = 0; start < p.queries; start += p.slab) {
         const int n = std::min(p.slab, p.queries - start);
         if (w > kQsaMaximumVerifyWidth) {
-            hipLaunchKernelGGL(score_panel, dim3(ceil_div(p.blocks, kPanelKeys), ceil_div(n, kPanelQueries)),
-                               dim3(kPanelThreads), 0, stream, c, query, start, n, p.blocks, p.budget, scores);
+            const dim3 panels(ceil_div(p.blocks, kPanelKeys), ceil_div(n, kPanelQueries));
+            if (score == QsaBlockScore::Bf16)
+                hipLaunchKernelGGL(score_panel_bf16, panels, dim3(kPanelThreads), 0, stream, c, query, start, n,
+                                   p.blocks, p.budget, scores);
+            else
+                hipLaunchKernelGGL(score_panel, panels, dim3(kPanelThreads), 0, stream, c, query, start, n,
+                                   p.blocks, p.budget, scores);
         } else {
             hipLaunchKernelGGL(score_decode, dim3(ceil_div(p.blocks, kDecodeKeys), n), dim3(kThreads),
                                0, stream, c, query, start, p.blocks, p.budget, scores);
