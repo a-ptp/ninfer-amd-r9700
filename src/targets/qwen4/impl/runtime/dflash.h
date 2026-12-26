@@ -13,6 +13,9 @@ public:
     Dflash(const ModelView& model, int lanes, int context, int chunk, int width, hipStream_t stream);
     [[nodiscard]] std::size_t state_bytes() const { return ring_storage_.capacity(); }
     [[nodiscard]] std::size_t workspace_bytes() const { return work_.capacity(); }
+    // Builds the 4-bit copy of the head; proposals of at most 16 columns then use it. Call
+    // before any proposal graph is captured.
+    void enable_q4_head();
     void append(const Tensor& features, const Tensor& positions, const Tensor& counts,
                 const Tensor& lanes);
     void propose(const Tensor& anchors, const Tensor& frontiers, const Tensor& valid,
@@ -28,6 +31,7 @@ private:
     DeviceArena ring_storage_;
     CyclicKVCache ring_;
     WorkspaceArena work_;
+    DeviceBuffer draft_head_, draft_head_scratch_; // optional 4-bit proposal head
 };
 
 } // namespace ninfer::targets::qwen4
