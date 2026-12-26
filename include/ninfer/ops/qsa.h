@@ -2,6 +2,7 @@
 
 #include "core/fp8_int4_paged_kv_cache.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -39,19 +40,47 @@ enum class QsaBlockScore : std::uint8_t { Fp32, Bf16 };
     return kQsaBlockTokens * static_cast<int>(budget) + kQsaBlockTokens - 1;
 }
 
-// All core layers first, then three sidecars per layer. The same physical page ID from
-// block_tables addresses all seven planes. The core view's block_table is not used: the
+// Raw index keys live outside the pages: only an unsealed block needs them. For each layer and
+// table row the open-block ring keeps kQsaOpenSlots entries indexed by slot % kQsaOpenSlots,
+// each a BF16 raw key [128] followed by its three I32 positions. An append stores the newest
+// kQsaOpenColumns columns of a row, so the three slots before its first position survive it.
+inline constexpr int kQsaOpenSlots = 16;
+inline constexpr int kQsaOpenColumns = 12;
+inline constexpr std::size_t kQsaOpenEntryBytes =
+    kQsaIndexHeadDim * sizeof(std::uint16_t) + 3 * sizeof(std::int32_t);
+
+// Row-major, then ring slot, then layer: the entries of one row's consecutive slots are
+// contiguous over all layers (the open block of a continuation image).
+[[nodiscard]] constexpr std::size_t qsa_open_slot_bytes(int layers) noexcept {
+    return static_cast<std::size_t>(layers) * kQsaOpenEntryBytes;
+}
+[[nodiscard]] constexpr std::size_t qsa_open_block_bytes(int layers, int table_rows) noexcept {
+    return static_cast<std::size_t>(table_rows) * kQsaOpenSlots * qsa_open_slot_bytes(layers);
+}
+
+// One layer's view: the entry of (table_row, slot) starts at
+// data + table_row * row_stride + (slot % kQsaOpenSlots) * slot_stride.
+struct QsaOpenBlocks {
+    std::byte* data        = nullptr;
+    std::size_t slot_stride = 0;
+    std::size_t row_stride  = 0;
+};
+
+// All core layers first, then one sealed-key plane per layer. The same physical page ID from
+// block_tables addresses all five planes. The core view's block_table is not used: the
 // Op selects rows from the pool-wide table using allocation-owned lane controls.
 class QsaPagedLayer {
 public:
     [[nodiscard]] const Fp8KInt4VPagedKVLayerView& core() const noexcept { return core_; }
-    [[nodiscard]] const Tensor& index_keys() const noexcept { return index_keys_; }
-    [[nodiscard]] const Tensor& positions() const noexcept { return positions_; }
     [[nodiscard]] const Tensor& block_keys() const noexcept { return block_keys_; }
     [[nodiscard]] const Tensor& block_tables() const noexcept { return pool_->block_tables(); }
+    [[nodiscard]] const QsaOpenBlocks& open_blocks() const noexcept { return open_; }
+    // The whole pool's ring storage, for alias checks.
+    [[nodiscard]] DeviceSpan open_block_storage() const noexcept { return open_storage_; }
 
 private:
-    friend QsaPagedLayer bind_qsa_paged_layer(const PagedKVPool&, const Fp8KInt4VPagedKVSpec&, int);
+    friend QsaPagedLayer bind_qsa_paged_layer(const PagedKVPool&, const Fp8KInt4VPagedKVSpec&, int,
+                                              DeviceSpan);
     friend void qsa_validate_append_layer(const Tensor&, const Tensor&, const Tensor&, const Tensor&,
                                           const Tensor&, const QsaAppendPanel&,
                                           const QsaPagedLayer&, const Tensor&, hipStream_t);
@@ -61,20 +90,24 @@ private:
     friend void qsa_selected_attention(const Tensor&, const Tensor&, const QsaAppendPanel&,
                                        const QsaPagedLayer&, QsaSelectBudget, int, const Tensor&,
                                        const Tensor&, const Tensor&, DeviceSpan, hipStream_t);
-    QsaPagedLayer(const PagedKVPool& pool, Fp8KInt4VPagedKVLayerView core, Tensor index_keys,
-                  Tensor positions, Tensor block_keys)
-        : pool_(&pool), core_(core), index_keys_(index_keys), positions_(positions), block_keys_(block_keys) {}
+    QsaPagedLayer(const PagedKVPool& pool, Fp8KInt4VPagedKVLayerView core, Tensor block_keys,
+                  QsaOpenBlocks open, DeviceSpan open_storage)
+        : pool_(&pool), core_(core), block_keys_(block_keys), open_(open),
+          open_storage_(open_storage) {}
 
     const PagedKVPool* pool_;
     Fp8KInt4VPagedKVLayerView core_;
-    Tensor index_keys_;   // BF16 [128,64,physical_pages], raw projection outputs
-    Tensor positions_;    // I32  [64,3,physical_pages], axis-major inside a page
     Tensor block_keys_;   // FP32 [128,16,physical_pages], one key per four slots
+    QsaOpenBlocks open_;
+    DeviceSpan open_storage_;
 };
 
 [[nodiscard]] std::vector<PagedKVPlaneSpec> qsa_paged_plane_specs(const Fp8KInt4VPagedKVSpec& core);
+// open_blocks is qsa_open_block_bytes(layers, table_rows) of I32-aligned device storage at a
+// fixed address, disjoint from the pool and shared by all layers of that pool.
 [[nodiscard]] QsaPagedLayer bind_qsa_paged_layer(const PagedKVPool& pool,
-                                                 const Fp8KInt4VPagedKVSpec& core, int layer);
+                                                 const Fp8KInt4VPagedKVSpec& core, int layer,
+                                                 DeviceSpan open_blocks);
 
 // Immutable device ingress for one compact row. Staged by the owner of the block table,
 // not by a model kernel. max_append bounds the suffix by both entitlement and context.
@@ -111,9 +144,11 @@ struct QsaAppendPanel {
 void qsa_prepare_append(const QsaAppendPanel& panel, const PagedKVPool& pool, hipStream_t stream);
 
 // Check fixed workspace before writing slots, positions or lane controls. None may overlap
-// any persistent plane or the block table. The completion marker runs after all layers.
+// any persistent plane, the block table or the pool's open-block ring. The completion marker
+// runs after all layers.
 void qsa_validate_append_workspace(const QsaAppendPanel& panel, const Tensor& represented_k,
-                                   const PagedKVPool& pool, hipStream_t stream);
+                                   const PagedKVPool& pool, DeviceSpan open_blocks,
+                                   hipStream_t stream);
 void qsa_complete_append(const QsaAppendPanel& panel, hipStream_t stream);
 
 /**
@@ -129,15 +164,20 @@ void qsa_complete_append(const QsaAppendPanel& panel, hipStream_t stream);
  * the represented K and unchanged V with the startup-selected NVFP4 G16 or TQ-K4-V3
  * codec. TQ rotates only these core vectors, after K's RoPE.
  *
- * Copy BF16 index_k [128,W,B] and all three positions exactly. For each written last
- * slot of a four-token block, compute BF16_rne((k0+k1+k2+k3)*0.25) in FP32 slot order,
- * then FP32 zero-centered RMSNorm (BF16 weight [128]) and RoPE at the block's first
- * slot. Store the sealed vector as FP32. Unlike core Q/K, index sealing follows
- * upstream's FP64 angle formation and modulo-2pi reduction before FP32 sin/cos,
- * with no BF16 cast between norm and rotation. Both profiles use 32 rotate-half
- * pairs with angle position[pair%3] * 1e7^(-pair/32). An overwrite of
- * the last slot re-seals the block. The prior slots must be either in the valid
- * prefix or written by this append. Never read raw keys of an incomplete block.
+ * Seal first: for each active last slot of a four-token block, compute
+ * BF16_rne((k0+k1+k2+k3)*0.25) in FP32 slot order, then FP32 zero-centered RMSNorm (BF16
+ * weight [128]) and RoPE at the block's first slot. Store the sealed vector as FP32. A slot
+ * at or past the row's first position takes its BF16 index_k [128,W,B] and positions from the
+ * panel; an earlier slot (at most three) from the open-block ring. Unlike core Q/K, index
+ * sealing follows upstream's FP64 angle formation and modulo-2pi reduction before FP32
+ * sin/cos, with no BF16 cast between norm and rotation. Both profiles use 32 rotate-half
+ * pairs with angle position[pair%3] * 1e7^(-pair/32). An overwrite of the last slot
+ * re-seals the block. The prior slots must be either in the valid prefix or written by this
+ * append. Never read raw keys of an incomplete block.
+ *
+ * Then copy index_k and all three positions of the row's newest kQsaOpenColumns active
+ * columns exactly into the ring. After a wider panel the ring holds only those columns, not
+ * the slots before the row's first position: resolve such a row in full or discard it.
  *
  * Padding does not read any input or write any page data. Nonfinite input and codec
  * failures set only that row's status; failed bytes are provisional and must not be
@@ -146,7 +186,7 @@ void qsa_complete_append(const QsaAppendPanel& panel, hipStream_t stream);
  *
  * All tensors are dense and disjoint except for read-only layer inputs, with their natural
  * type alignment. Layer inputs cannot overlap any persistent pool storage (even at other
- * layers). Workspace is caller-owned BF16 [256,2,W,B] for represented codec K.
+ * layers) or the ring. Workspace is caller-owned BF16 [256,2,W,B] for represented codec K.
  * Asynchronous and graph-capturable on the same explicit stream as preparation.
  */
 // Host preflight also used before staging ingress for the first layer of an eager round.

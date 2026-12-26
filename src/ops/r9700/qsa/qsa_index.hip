@@ -662,8 +662,8 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
         for (auto r : inputs) disjoint(writes[i], r);
         for (std::size_t j = 0; j < i; ++j) disjoint(writes[i], writes[j]);
     }
-    check_pool_aliases(*layer.pool_, writes);
-    check_pool_aliases(*layer.pool_, inputs);
+    check_layer_aliases(*layer.pool_, layer.open_block_storage(), writes);
+    check_layer_aliases(*layer.pool_, layer.open_block_storage(), inputs);
 
     const Columns c{static_cast<const int*>(panel.slots.data), static_cast<const int*>(panel.positions.data),
                     panel.lanes, panel.results, static_cast<const int*>(tables.data),

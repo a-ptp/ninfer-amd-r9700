@@ -77,12 +77,15 @@ Fp8KInt4VPagedKVSpec spec(int context, int rows) {
 
 struct Storage {
     PagedKVPoolLayout layout;
+    LayoutRegion ring;
     DeviceBuffer data;
+    [[nodiscard]] DeviceSpan open_blocks() const { return ring.bind({data.data(), data.size()}); }
     explicit Storage(const Fp8KInt4VPagedKVSpec& shape) {
         LayoutBuilder b;
         layout = plan_paged_kv_pool(b, {.page_group_count = shape.page_group_count,
                                        .logical_page_capacity = shape.logical_page_capacity,
                                        .table_rows = shape.table_rows, .planes = qsa_paged_plane_specs(shape)});
+        ring = b.add(qsa_open_block_bytes(shape.layer_count, shape.table_rows), 256, "open-block ring");
         data = DeviceBuffer(b.finish());
     }
 };
@@ -102,7 +105,7 @@ struct Cache {
 
     Cache(int context, int rows, bool exact_ties)
         : shape(spec(context, rows)), storage(shape), pool({storage.data.data(), storage.data.size()}, storage.layout),
-          layer(bind_qsa_paged_layer(pool, shape, 0)), tables(shape.page_group_count),
+          layer(bind_qsa_paged_layer(pool, shape, 0, storage.open_blocks())), tables(shape.page_group_count),
           logical(static_cast<std::size_t>(shape.page_group_count) * 16),
           pages(static_cast<int>(shape.logical_page_capacity)), ties(exact_ties) {
         unsigned rng = 0xc3815890;
@@ -570,11 +573,13 @@ void qualify(hipStream_t stream) {
         invalid.pos[(1 * 3 + 1) * 8] = kNative;
         invalid.host_query[2 * 8 + 1][0] = 0x7fc0;
         invalid.stage();
-        rejects([&] {
-            const Tensor alias(cache.layer.positions().data, DType::I32, {8, 5});
-            qsa_index_select(invalid.query, invalid.weight, invalid.panel, cache.layer, invalid.budget,
-                             invalid.limit, invalid.ids, alias, invalid.scratch, stream);
-        });
+        for (void* persistent : {cache.layer.block_keys().data, cache.layer.open_block_storage().data}) {
+            rejects([&] {
+                const Tensor alias(persistent, DType::I32, {8, 5});
+                qsa_index_select(invalid.query, invalid.weight, invalid.panel, cache.layer, invalid.budget,
+                                 invalid.limit, invalid.ids, alias, invalid.scratch, stream);
+            });
+        }
         invalid.select();
         invalid.status(std::array<unsigned, 5>{0, Fp8Int4KvAppendInvalidPosition, Fp8Int4KvAppendNonfiniteInput,
                                               Fp8Int4KvAppendInvalidPosition, Fp8Int4KvAppendInvalidAddress});

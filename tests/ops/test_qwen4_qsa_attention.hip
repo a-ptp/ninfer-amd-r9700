@@ -96,7 +96,9 @@ Fp8KInt4VPagedKVSpec spec(KvCacheFormat format, int limit, int rows) {
 
 struct Storage {
     PagedKVPoolLayout layout;
+    LayoutRegion ring;
     DeviceBuffer bytes;
+    [[nodiscard]] DeviceSpan open_blocks() const { return ring.bind({bytes.data(), bytes.size()}); }
 
     explicit Storage(const Fp8KInt4VPagedKVSpec& s) {
         LayoutBuilder b;
@@ -104,6 +106,7 @@ struct Storage {
                                         .logical_page_capacity = s.logical_page_capacity,
                                         .table_rows            = s.table_rows,
                                         .planes                = qsa_paged_plane_specs(s)});
+        ring   = b.add(qsa_open_block_bytes(s.layer_count, s.table_rows), 256, "open-block ring");
         bytes  = DeviceBuffer(b.finish());
     }
 };
@@ -118,7 +121,8 @@ struct Cache {
     Cache(hipStream_t stream, KvCacheFormat format, int limit, int rows)
         : shape(spec(format, limit, rows)), storage(shape),
           pool({storage.bytes.data(), storage.bytes.size()}, storage.layout),
-          layer(bind_qsa_paged_layer(pool, shape, 0)), mapping(shape.page_group_count) {
+          layer(bind_qsa_paged_layer(pool, shape, 0, storage.open_blocks())),
+          mapping(shape.page_group_count) {
         const int logical = static_cast<int>(shape.logical_page_capacity);
         for (int r = 0; r < rows; ++r)
             for (int p = 0; p < logical; ++p)
